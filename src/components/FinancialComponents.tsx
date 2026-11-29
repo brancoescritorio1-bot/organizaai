@@ -146,29 +146,34 @@ export const FinancialHeader: React.FC<FinancialHeaderProps> = ({
 // --- Standard Status Badge (Apple-inspired) ---
 export const FinancialStatusBadge: React.FC<{
   status: string;
+  labelOverride?: string;
   className?: string;
-}> = ({ status, className }) => {
+}> = ({ status, labelOverride, className }) => {
   const norm = (status || '').toLowerCase();
-  const isPaid = norm === 'pago';
+  const isPaid = norm === 'pago' || norm === 'quitada';
+  const isPartial = norm === 'parcial';
   const isPending = norm === 'pendente';
   const isOverdue = norm === 'vencida';
   const isRetained = norm === 'retida';
 
   let colorClass = 'bg-[#f5f5f7] dark:bg-white/[0.08] text-[#515154] dark:text-zinc-300 border-black/[0.08] dark:border-white/[0.1]';
-  let label = status || 'N/A';
+  let label = labelOverride || status || 'N/A';
 
   if (isPaid) {
     colorClass = 'bg-[#34c759]/10 dark:bg-[#34c759]/15 text-[#247c3b] dark:text-[#4ade80] border-[#34c759]/20';
-    label = 'Pago';
+    label = labelOverride || (norm === 'quitada' ? 'Quitada' : 'Pago');
+  } else if (isPartial) {
+    colorClass = 'bg-[#0071e3]/10 dark:bg-[#0071e3]/15 text-[#0071e3] dark:text-[#4ea3ff] border-[#0071e3]/20';
+    label = labelOverride || 'Parcial';
   } else if (isPending) {
     colorClass = 'bg-[#ff9500]/10 dark:bg-[#ff9500]/15 text-[#b26a00] dark:text-[#ffb340] border-[#ff9500]/20';
-    label = 'Pendente';
+    label = labelOverride || 'Pendente';
   } else if (isOverdue) {
     colorClass = 'bg-[#ff3b30]/10 dark:bg-[#ff3b30]/15 text-[#c92a24] dark:text-[#f87171] border-[#ff3b30]/20';
-    label = 'Vencida';
+    label = labelOverride || 'Vencida';
   } else if (isRetained) {
     colorClass = 'bg-[#0071e3]/10 dark:bg-[#0071e3]/15 text-[#0071e3] dark:text-[#4ea3ff] border-[#0071e3]/20';
-    label = 'Retida';
+    label = labelOverride || 'Retida';
   }
 
   return (

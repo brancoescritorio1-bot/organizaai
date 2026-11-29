@@ -58,8 +58,8 @@ export interface CreditCardInvoiceInfo {
 /**
  * Determines which invoice billing cycle and due date a credit card purchase (or installment) belongs to.
  * - Effective closing day in purchase month is clamped to calendar days in that month (28/29/30/31).
- * - Purchases ON or BEFORE effective closing day enter the current cycle closing in purchase month.
- * - Purchases AFTER effective closing day enter the next billing cycle.
+ * - Purchases BEFORE effective closing day enter the current cycle closing in purchase month.
+ * - Purchases ON or AFTER effective closing day enter the NEXT billing cycle (closing day belongs to next cycle).
  * - If dueDay <= closingDay, due date shifts to the month after closing (e.g., closes 25th, due 5th of next month).
  * - installmentIndex (0-indexed) advances the due competence month while keeping the card's configured dueDay clamped per month.
  */
@@ -100,7 +100,8 @@ export function calculateCreditCardInvoiceDates(
   const instOffset = Math.max(0, Math.floor(Number(installmentIndex) || 0));
 
   const effectiveClosingDayInPurchaseMonth = clampDayToMonth(y, m - 1, cleanClosingDay);
-  const cycleShift = d > effectiveClosingDayInPurchaseMonth ? 1 : 0;
+  // Closing day itself belongs to the NEXT billing cycle (e.g. closes 9th: 08 -> current cycle, 09 -> next cycle)
+  const cycleShift = d >= effectiveClosingDayInPurchaseMonth ? 1 : 0;
 
   const baseClosing = shiftYearMonth(y, m - 1, cycleShift + instOffset);
   const closingDateStr = formatYearMonthDay(baseClosing.year, baseClosing.month, cleanClosingDay);
@@ -121,6 +122,7 @@ export function calculateCreditCardInvoiceDates(
 
 /**
  * Computes the billing window [startDate, endDate] and actual dueDate for a card's invoice due in (targetYear, targetMonth 0-indexed).
+ * Since closing day belongs to the NEXT cycle, a billing window runs from prevClosingDay (inclusive) through the day BEFORE currClosingDay (inclusive).
  */
 export function getCreditCardInvoiceWindow(
   targetYear: number,
@@ -143,10 +145,10 @@ export function getCreditCardInvoiceWindow(
   const prevClosingYM = shiftYearMonth(closingYM.year, closingYM.month, -1);
 
   const clampedPrevClose = clampDayToMonth(prevClosingYM.year, prevClosingYM.month, cleanClosingDay);
-  const startDate = new Date(prevClosingYM.year, prevClosingYM.month, clampedPrevClose + 1, 12, 0, 0);
+  const startDate = new Date(prevClosingYM.year, prevClosingYM.month, clampedPrevClose, 12, 0, 0);
 
   const clampedCurrClose = clampDayToMonth(closingYM.year, closingYM.month, cleanClosingDay);
-  const endDate = new Date(closingYM.year, closingYM.month, clampedCurrClose, 12, 0, 0);
+  const endDate = new Date(closingYM.year, closingYM.month, clampedCurrClose - 1, 12, 0, 0);
 
   const clampedDueDay = clampDayToMonth(targetYear, targetMonth, cleanDueDay);
   const dueDate = new Date(targetYear, targetMonth, clampedDueDay, 12, 0, 0);
@@ -164,14 +166,24 @@ export function getCreditCardInvoiceWindow(
   };
 }
 
+export function isCardDueOnPurchaseDate(
+  acc?: Pick<FinancialAccount, 'type' | 'closing_day' | 'due_day' | 'due_on_purchase'> | null
+): boolean {
+  if (!acc || acc.type !== 'credito') return false;
+  if (acc.due_on_purchase === true) return true;
+  if (acc.due_on_purchase === false) return false;
+  return acc.closing_day == null && acc.due_day == null;
+}
+
 /**
  * Resolves the canonical competence year & 0-indexed month for ANY transaction.
- * For credit cards: uses due_date (invoice competence month), falling back to calculateCreditCardInvoiceDates.
- * For liquid accounts: uses transaction date (YYYY-MM-DD).
+ * - For credit cards: uses due_date (invoice competence month), falling back to purchase-date progression (if due_on_purchase) or calculateCreditCardInvoiceDates.
+ * - For installment transactions on liquid accounts: uses due_date when present (preserving original purchase date in `date`), falling back to `date`.
+ * - For single liquid transactions: uses transaction `date` (YYYY-MM-DD).
  */
 export function getTransactionCompetence(
   tx: Pick<FinancialTransaction, 'date' | 'due_date' | 'account_id' | 'is_installment' | 'installment_number'>,
-  account?: Pick<FinancialAccount, 'type' | 'closing_day' | 'due_day'> | null
+  account?: Pick<FinancialAccount, 'type' | 'closing_day' | 'due_day' | 'due_on_purchase'> | null
 ): { year: number; month: number } {
   if (account?.type === 'credito') {
     const cleanDue = normalizeDateStr(tx.due_date);
@@ -180,6 +192,14 @@ export function getTransactionCompetence(
       if (y && m) return { year: y, month: m - 1 };
     }
     const instOffset = tx.is_installment ? Math.max(0, Number(tx.installment_number || 1) - 1) : 0;
+    if (isCardDueOnPurchaseDate(account)) {
+      const cleanTxDate = normalizeDateStr(tx.date);
+      if (cleanTxDate) {
+        const dueOnPurchaseStr = addMonthsPreservingDay(cleanTxDate, instOffset);
+        const [y, m] = dueOnPurchaseStr.split('-').map(Number);
+        if (y && m) return { year: y, month: m - 1 };
+      }
+    }
     const info = calculateCreditCardInvoiceDates(
       tx.date,
       Number(account.closing_day || 1),
@@ -187,6 +207,14 @@ export function getTransactionCompetence(
       instOffset
     );
     return { year: info.dueYear, month: info.dueMonth };
+  }
+
+  if (tx.is_installment) {
+    const cleanDue = normalizeDateStr(tx.due_date);
+    if (cleanDue) {
+      const [y, m] = cleanDue.split('-').map(Number);
+      if (y && m) return { year: y, month: m - 1 };
+    }
   }
 
   const cleanDate = normalizeDateStr(tx.date);
@@ -200,7 +228,7 @@ export function getTransactionCompetence(
 
 export function doesTransactionBelongToCompetence(
   tx: Pick<FinancialTransaction, 'date' | 'due_date' | 'account_id' | 'is_installment' | 'installment_number'>,
-  account: Pick<FinancialAccount, 'type' | 'closing_day' | 'due_day'> | null | undefined,
+  account: Pick<FinancialAccount, 'type' | 'closing_day' | 'due_day' | 'due_on_purchase'> | null | undefined,
   targetYear: number,
   targetMonth: number
 ): boolean {
@@ -210,12 +238,61 @@ export function doesTransactionBelongToCompetence(
 
 export function isTransactionBeforeCompetence(
   tx: Pick<FinancialTransaction, 'date' | 'due_date' | 'account_id' | 'is_installment' | 'installment_number'>,
-  account: Pick<FinancialAccount, 'type' | 'closing_day' | 'due_day'> | null | undefined,
+  account: Pick<FinancialAccount, 'type' | 'closing_day' | 'due_day' | 'due_on_purchase'> | null | undefined,
   targetYear: number,
   targetMonth: number
 ): boolean {
   const comp = getTransactionCompetence(tx, account);
   return comp.year < targetYear || (comp.year === targetYear && comp.month < targetMonth);
+}
+
+export function parseSplitsSafe(rawSplits: unknown): FinancialTransactionSplit[] {
+  let parsed: unknown = rawSplits;
+  if (typeof parsed === 'string') {
+    try {
+      parsed = JSON.parse(parsed);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(parsed)) return [];
+  return parsed
+    .filter((item): item is Record<string, any> => Boolean(item && typeof item === 'object'))
+    .map((s) => ({
+      name: String(s.name || '').trim(),
+      amount: round2(Number(s.amount || 0)),
+      status: s.status === 'pago' ? ('pago' as const) : ('pendente' as const),
+    }))
+    .filter((s) => s.name.length > 0);
+}
+
+export function getTransactionPaidAndPending(
+  tx: Pick<FinancialTransaction, 'amount' | 'status' | 'splits'>
+): {
+  amount: number;
+  paid: number;
+  pending: number;
+  isPartiallyPaid: boolean;
+} {
+  const amount = round2(Math.max(0, Number(tx.amount || 0)));
+  if (tx.status === 'pago') {
+    return { amount, paid: amount, pending: 0, isPartiallyPaid: false };
+  }
+  const splits = parseSplitsSafe(tx.splits);
+  if (splits.length === 0) {
+    return { amount, paid: 0, pending: amount, isPartiallyPaid: false };
+  }
+  const paidSplits = round2(
+    splits.reduce((sum, s) => sum + (s.status === 'pago' ? Math.max(0, Number(s.amount || 0)) : 0), 0)
+  );
+  const paid = Math.min(amount, Math.max(0, paidSplits));
+  const pending = round2(Math.max(0, amount - paid));
+  return {
+    amount,
+    paid,
+    pending,
+    isPartiallyPaid: paid > 0 && pending > 0,
+  };
 }
 
 export function distributeInstallmentsCents(totalAmount: number, totalInstallments: number): number[] {
@@ -239,14 +316,15 @@ export function distributeSplitsCents(
   forceInitialPending: boolean = false
 ): FinancialTransactionSplit[][] {
   const n = Math.max(1, Math.floor(totalInstallments));
-  if (!Array.isArray(splits) || splits.length === 0) {
+  const cleanSplits = parseSplitsSafe(splits);
+  if (cleanSplits.length === 0) {
     return Array.from({ length: n }, () => []);
   }
 
-  const distributedPerPerson = splits.map((s) => {
+  const distributedPerPerson = cleanSplits.map((s) => {
     const amounts = distributeInstallmentsCents(Number(s.amount || 0), n);
     return {
-      name: String(s.name || '').trim(),
+      name: s.name,
       amounts,
       defaultStatus: forceInitialPending ? ('pendente' as const) : (s.status || 'pendente'),
     };
@@ -254,22 +332,20 @@ export function distributeSplitsCents(
 
   const result: FinancialTransactionSplit[][] = [];
   for (let i = 0; i < n; i++) {
-    const existingForInst = existingPerInstallmentSplits?.[i];
+    const existingForInst = parseSplitsSafe(existingPerInstallmentSplits?.[i]);
     result.push(
-      distributedPerPerson
-        .filter((p) => p.name.length > 0)
-        .map((p) => {
-          const matchedExisting = Array.isArray(existingForInst)
-            ? existingForInst.find((es) => String(es.name || '').trim().toLowerCase() === p.name.toLowerCase())
-            : undefined;
-          return {
-            name: p.name,
-            amount: p.amounts[i],
-            status: forceInitialPending
-              ? 'pendente'
-              : matchedExisting?.status || p.defaultStatus,
-          };
-        })
+      distributedPerPerson.map((p) => {
+        const matchedExisting = existingForInst.find(
+          (es) => es.name.toLowerCase() === p.name.toLowerCase()
+        );
+        return {
+          name: p.name,
+          amount: p.amounts[i],
+          status: forceInitialPending
+            ? 'pendente'
+            : matchedExisting?.status || p.defaultStatus,
+        };
+      })
     );
   }
   return result;
@@ -306,7 +382,7 @@ export function resolvePurchaseGroup(
 ): ResolvedPurchaseGroup {
   const isInst = Boolean(tx.is_installment && Number(tx.total_installments || 1) > 1);
   if (!isInst) {
-    const amt = round2(Number(tx.amount || 0));
+    const { amount: amt, paid, pending, isPartiallyPaid } = getTransactionPaidAndPending(tx);
     const discount = round2(Number(tx.discount_amount || 0));
     const gross = tx.gross_amount != null ? round2(Number(tx.gross_amount)) : round2(amt + discount);
     const isPaid = tx.status === 'pago';
@@ -320,12 +396,12 @@ export function resolvePurchaseGroup(
       discountAmount: discount,
       purchaseDate: normalizeDateStr(tx.date),
       totalInstallments: 1,
-      splits: (tx.splits || []).map((s) => ({ ...s, amount: round2(Number(s.amount || 0)) })),
+      splits: parseSplitsSafe(tx.splits),
       paidCount: isPaid ? 1 : 0,
       pendingCount: isPaid ? 0 : 1,
-      paidAmount: isPaid ? amt : 0,
-      pendingAmount: isPaid ? 0 : amt,
-      consolidatedStatus: isPaid ? 'quitada' : 'pendente',
+      paidAmount: paid,
+      pendingAmount: pending,
+      consolidatedStatus: pending === 0 && isPaid ? 'quitada' : isPartiallyPaid ? 'parcial' : 'pendente',
     };
   }
 
@@ -357,28 +433,25 @@ export function resolvePurchaseGroup(
     { name: string; amountCents: number; allPaid: boolean; anyPaid: boolean }
   >();
   safeSiblings.forEach((s) => {
-    if (Array.isArray(s.splits)) {
-      s.splits.forEach((sp) => {
-        const trimmed = String(sp.name || '').trim();
-        if (!trimmed) return;
-        const key = trimmed.toLowerCase();
-        const existing = splitsMap.get(key);
-        const spPaid = sp.status === 'pago';
-        const cents = Math.round(Number(sp.amount || 0) * 100);
-        if (existing) {
-          existing.amountCents += cents;
-          existing.allPaid = existing.allPaid && spPaid;
-          existing.anyPaid = existing.anyPaid || spPaid;
-        } else {
-          splitsMap.set(key, {
-            name: trimmed,
-            amountCents: cents,
-            allPaid: spPaid,
-            anyPaid: spPaid,
-          });
-        }
-      });
-    }
+    const parsedSplits = parseSplitsSafe(s.splits);
+    parsedSplits.forEach((sp) => {
+      const key = sp.name.toLowerCase();
+      const existing = splitsMap.get(key);
+      const spPaid = sp.status === 'pago' || s.status === 'pago';
+      const cents = Math.round(Number(sp.amount || 0) * 100);
+      if (existing) {
+        existing.amountCents += cents;
+        existing.allPaid = existing.allPaid && spPaid;
+        existing.anyPaid = existing.anyPaid || spPaid;
+      } else {
+        splitsMap.set(key, {
+          name: sp.name,
+          amountCents: cents,
+          allPaid: spPaid,
+          anyPaid: spPaid,
+        });
+      }
+    });
   });
 
   const splits: FinancialTransactionSplit[] = Array.from(splitsMap.values()).map((v) => ({
@@ -390,12 +463,12 @@ export function resolvePurchaseGroup(
   const paidCount = safeSiblings.filter((s) => s.status === 'pago').length;
   const pendingCount = safeSiblings.length - paidCount;
   const paidAmount = round2(
-    safeSiblings.filter((s) => s.status === 'pago').reduce((sum, s) => sum + Number(s.amount || 0), 0)
+    safeSiblings.reduce((sum, s) => sum + getTransactionPaidAndPending(s).paid, 0)
   );
   const pendingAmount = round2(Math.max(0, totalAmount - paidAmount));
 
   const consolidatedStatus: ConsolidatedPurchaseStatus =
-    pendingCount === 0 ? 'quitada' : paidCount > 0 ? 'parcial' : 'pendente';
+    pendingCount === 0 ? 'quitada' : paidCount > 0 || paidAmount > 0 ? 'parcial' : 'pendente';
 
   return {
     parentId,
@@ -414,6 +487,23 @@ export function resolvePurchaseGroup(
     pendingAmount,
     consolidatedStatus,
   };
+}
+
+/**
+ * Builds an O(1) lookup map from any transaction ID to its consolidated purchase group info.
+ */
+export function buildPurchaseGroupSummaryMap(
+  transactions: FinancialTransaction[]
+): Map<number, ResolvedPurchaseGroup> {
+  const map = new Map<number, ResolvedPurchaseGroup>();
+  for (const tx of transactions) {
+    if (map.has(Number(tx.id))) continue;
+    const group = resolvePurchaseGroup(tx, transactions);
+    for (const sib of group.siblings) {
+      map.set(Number(sib.id), group);
+    }
+  }
+  return map;
 }
 
 export function getAccountCreditLimit(acc?: Pick<FinancialAccount, 'type' | 'credit_limit' | 'initial_balance'> | null): number {
@@ -458,6 +548,7 @@ export interface AccountSummaryItem {
   credit_available: number | null;
   closing_day?: number | null;
   due_day?: number | null;
+  due_on_purchase?: boolean | null;
   invoice_due_date?: string | null;
   invoice_total: number;
   invoice_paid: number;
@@ -548,6 +639,7 @@ export function computeFinancialDashboard(params: {
 
   accounts.forEach((acc) => {
     const isCard = acc.type === 'credito';
+    const dueOnPurchase = isCardDueOnPurchaseDate(acc);
     const closingDay = Number(acc.closing_day || 1);
     const dueDay = Number(acc.due_day || 10);
     const limit = getAccountCreditLimit(acc);
@@ -564,7 +656,12 @@ export function computeFinancialDashboard(params: {
       credit_available: isCard && limit > 0 ? limit : null,
       closing_day: acc.closing_day ?? null,
       due_day: acc.due_day ?? null,
-      invoice_due_date: isCard ? getCreditCardInvoiceWindow(filterYear, filterMonth, closingDay, dueDay).dueStr : null,
+      due_on_purchase: dueOnPurchase,
+      invoice_due_date: isCard
+        ? dueOnPurchase
+          ? null
+          : getCreditCardInvoiceWindow(filterYear, filterMonth, closingDay, dueDay).dueStr
+        : null,
       invoice_total: 0,
       invoice_paid: 0,
       invoice_pending: 0,
@@ -588,6 +685,9 @@ export function computeFinancialDashboard(params: {
     const isBeforeMonth = isTransactionBeforeCompetence(t, acc, filterYear, filterMonth);
     const isUpToMonth = belongsToMonth || isBeforeMonth;
 
+    const { paid: paidPortion, pending: pendingPortion } = getTransactionPaidAndPending(t);
+    const parsedSplits = parseSplitsSafe(t.splits);
+
     const accSummary = t.account_id != null ? accountsSummaryMap.get(Number(t.account_id)) : undefined;
 
     // 1. Account balances & credit card limit usage
@@ -598,32 +698,21 @@ export function computeFinancialDashboard(params: {
           accSummary.projected_balance = round2(accSummary.projected_balance + signed);
           if (isPaid) {
             accSummary.balance = round2(accSummary.balance + signed);
+          } else if (t.type === 'despesa' && paidPortion > 0) {
+            accSummary.balance = round2(accSummary.balance - paidPortion);
           }
         }
       } else {
         // Credit card used limit across ALL unpaid items (including future installments)
         if (!isPaid && !isTransfer) {
-          const delta = t.type === 'despesa' ? amount : -amount;
+          const delta = t.type === 'despesa' ? pendingPortion : -amount;
           accSummary.credit_used = round2(accSummary.credit_used + delta);
         }
         if (belongsToMonth && !isTransfer) {
           if (t.type === 'despesa') {
-            const paidPart =
-              Array.isArray(t.splits) && t.splits.length > 0 && !isPaid
-                ? round2(
-                    t.splits.reduce(
-                      (sSum, s) => sSum + (s.status === 'pago' ? Number(s.amount || 0) : 0),
-                      0
-                    )
-                  )
-                : isPaid
-                ? amount
-                : 0;
-            const boundedPaid = Math.min(amount, paidPart);
-            const pendingPart = round2(Math.max(0, amount - boundedPaid));
             accSummary.invoice_total = round2(accSummary.invoice_total + amount);
-            accSummary.invoice_paid = round2(accSummary.invoice_paid + boundedPaid);
-            accSummary.invoice_pending = round2(accSummary.invoice_pending + pendingPart);
+            accSummary.invoice_paid = round2(accSummary.invoice_paid + paidPortion);
+            accSummary.invoice_pending = round2(accSummary.invoice_pending + pendingPortion);
           } else {
             // Credit/refund on card reduces invoice total and pending
             accSummary.invoice_total = round2(accSummary.invoice_total - amount);
@@ -638,11 +727,15 @@ export function computeFinancialDashboard(params: {
     }
 
     // 2. Previous realized liquid cash balance
-    if (isBeforeMonth && !isCreditCard && isPaid) {
-      if (t.type === 'receita') {
-        previousRealizedBalance = round2(previousRealizedBalance + amount);
-      } else {
-        previousRealizedBalance = round2(previousRealizedBalance - amount);
+    if (isBeforeMonth && !isCreditCard) {
+      if (isPaid) {
+        if (t.type === 'receita') {
+          previousRealizedBalance = round2(previousRealizedBalance + amount);
+        } else {
+          previousRealizedBalance = round2(previousRealizedBalance - amount);
+        }
+      } else if (t.type === 'despesa' && paidPortion > 0) {
+        previousRealizedBalance = round2(previousRealizedBalance - paidPortion);
       }
     }
 
@@ -654,6 +747,8 @@ export function computeFinancialDashboard(params: {
         if (isPaid) {
           if (t.type === 'receita') monthLiquidPaidIn = round2(monthLiquidPaidIn + amount);
           else monthLiquidPaidOut = round2(monthLiquidPaidOut + amount);
+        } else if (t.type === 'despesa' && paidPortion > 0) {
+          monthLiquidPaidOut = round2(monthLiquidPaidOut + paidPortion);
         }
       }
 
@@ -685,48 +780,15 @@ export function computeFinancialDashboard(params: {
         } else if (!isTransfer) {
           if (!isCreditCard) {
             monthLiquidExpense = round2(monthLiquidExpense + amount);
-            if (!isPaid) {
-              pendingPayablesMonth = round2(pendingPayablesMonth + amount);
+            if (pendingPortion > 0) {
+              pendingPayablesMonth = round2(pendingPayablesMonth + pendingPortion);
             }
           } else {
-            const paidPart =
-              Array.isArray(t.splits) && t.splits.length > 0 && !isPaid
-                ? round2(
-                    t.splits.reduce(
-                      (sSum, s) => sSum + (s.status === 'pago' ? Number(s.amount || 0) : 0),
-                      0
-                    )
-                  )
-                : isPaid
-                ? amount
-                : 0;
-            const boundedPaid = Math.min(amount, paidPart);
-            const pendingPart = round2(Math.max(0, amount - boundedPaid));
-
             creditCardMonthTotal = round2(creditCardMonthTotal + amount);
-            creditCardMonthPaid = round2(creditCardMonthPaid + boundedPaid);
-            creditCardMonthPending = round2(creditCardMonthPending + pendingPart);
-            pendingPayablesMonth = round2(pendingPayablesMonth + pendingPart);
+            creditCardMonthPaid = round2(creditCardMonthPaid + paidPortion);
+            creditCardMonthPending = round2(creditCardMonthPending + pendingPortion);
+            pendingPayablesMonth = round2(pendingPayablesMonth + pendingPortion);
           }
-
-          const paidPortion = isCreditCard
-            ? isPaid
-              ? amount
-              : Array.isArray(t.splits) && t.splits.length > 0
-              ? Math.min(
-                  amount,
-                  round2(
-                    t.splits.reduce(
-                      (sSum, s) => sSum + (s.status === 'pago' ? Number(s.amount || 0) : 0),
-                      0
-                    )
-                  )
-                )
-              : 0
-            : isPaid
-            ? amount
-            : 0;
-          const pendingPortion = round2(Math.max(0, amount - paidPortion));
 
           monthExpense = round2(monthExpense + amount);
           monthExpensePaid = round2(monthExpensePaid + paidPortion);
@@ -747,9 +809,9 @@ export function computeFinancialDashboard(params: {
         }
 
         // Splits / Responsibility Summary for the month
-        if (!isTransfer && !isInvPayment && Array.isArray(t.splits)) {
-          t.splits.forEach((s) => {
-            const trimmedName = String(s.name || '').trim() || 'Outros';
+        if (!isTransfer && !isInvPayment && parsedSplits.length > 0) {
+          parsedSplits.forEach((s) => {
+            const trimmedName = s.name || 'Outros';
             const key = trimmedName.toLowerCase();
             const sAmount = round2(Number(s.amount || 0));
             const sPaid = isPaid || s.status === 'pago';

@@ -102,6 +102,7 @@ export interface FinancialAccount {
   type: 'corrente' | 'credito' | 'dinheiro';
   closing_day?: number | null;
   due_day?: number | null;
+  due_on_purchase?: boolean | null;
 }
 
 export interface FinancialTransactionSplit {

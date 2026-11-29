@@ -7,6 +7,7 @@ import {
 } from '../../types';
 import {
   addMonthsPreservingDay,
+  buildPurchaseGroupSummaryMap,
   calculateCreditCardInvoiceDates,
   computeFinancialDashboard,
   distributeInstallmentsCents,
@@ -15,6 +16,8 @@ import {
   getAccountCreditLimit,
   getCreditCardInvoiceWindow,
   getTransactionCompetence,
+  getTransactionPaidAndPending,
+  isCardDueOnPurchaseDate,
   isInvoicePaymentTransaction,
   isTransferTransaction,
   resolvePurchaseGroup,
@@ -114,7 +117,7 @@ function makeInstallmentSeries(params: {
       type: 'despesa',
       category_id: categoryId,
       account_id: account.id,
-      date: account.type === 'credito' ? purchaseDate : addMonthsPreservingDay(purchaseDate, idx0),
+      date: purchaseDate,
       due_date: dueStr,
       status: isPaid ? 'pago' : 'pendente',
       is_installment: totalInstallments > 1,
@@ -287,31 +290,62 @@ test('Cenário 5: Divisão de responsabilidade por pessoa com preservação de s
   assert.equal(distributed[1][0].status, 'pendente');
 });
 
-test('Cenário 6: Ciclo do cartão antes, no dia e após fechamento (dueDay <= closingDay e dueDay > closingDay)', () => {
+test('Cenário 6: Ciclo do cartão antes, no dia (entra no próximo ciclo) e após fechamento', () => {
   // Cartão A: fecha dia 25, vence dia 05 do mês seguinte (dueDay <= closingDay)
   const beforeClose = calculateCreditCardInvoiceDates('2026-04-24', 25, 5, 0);
   assert.equal(beforeClose.closingDateStr, '2026-04-25');
   assert.equal(beforeClose.dueDateStr, '2026-05-05');
 
+  // Compra exatamente no dia do fechamento (25/04) entra na PRÓXIMA fatura (fecha 25/05, vence 05/06)
   const onClose = calculateCreditCardInvoiceDates('2026-04-25', 25, 5, 0);
-  assert.equal(onClose.closingDateStr, '2026-04-25');
-  assert.equal(onClose.dueDateStr, '2026-05-05');
+  assert.equal(onClose.closingDateStr, '2026-05-25');
+  assert.equal(onClose.dueDateStr, '2026-06-05');
 
   const afterClose = calculateCreditCardInvoiceDates('2026-04-26', 25, 5, 0);
   assert.equal(afterClose.closingDateStr, '2026-05-25');
   assert.equal(afterClose.dueDateStr, '2026-06-05');
 
+  // Exemplo real: fecha dia 9, vence dia 16 (dueDay > closingDay)
+  const day8 = calculateCreditCardInvoiceDates('2026-10-08', 9, 16, 0);
+  assert.equal(day8.closingDateStr, '2026-10-09');
+  assert.equal(day8.dueDateStr, '2026-10-16');
+
+  const day9 = calculateCreditCardInvoiceDates('2026-10-09', 9, 16, 0);
+  assert.equal(day9.closingDateStr, '2026-11-09');
+  assert.equal(day9.dueDateStr, '2026-11-16');
+
+  const day10 = calculateCreditCardInvoiceDates('2026-10-10', 9, 16, 0);
+  assert.equal(day10.closingDateStr, '2026-11-09');
+  assert.equal(day10.dueDateStr, '2026-11-16');
+
+  // Janela da fatura com vencimento em 16/11/2026: de 09/10 até 08/11
+  const winNov = getCreditCardInvoiceWindow(2026, 10, 9, 16);
+  assert.equal(winNov.startStr, '2026-10-09');
+  assert.equal(winNov.endStr, '2026-11-08');
+  assert.equal(winNov.dueStr, '2026-11-16');
+
   // Cartão B: fecha dia 05, vence dia 15 do mesmo mês (dueDay > closingDay)
   const cardBBefore = calculateCreditCardInvoiceDates('2026-04-04', 5, 15, 0);
   assert.equal(cardBBefore.dueDateStr, '2026-04-15');
 
+  const cardBOnClose = calculateCreditCardInvoiceDates('2026-04-05', 5, 15, 0);
+  assert.equal(cardBOnClose.dueDateStr, '2026-05-15');
+
   const cardBAfter = calculateCreditCardInvoiceDates('2026-04-06', 5, 15, 0);
   assert.equal(cardBAfter.dueDateStr, '2026-05-15');
 
+  // Cartão que fecha dia 1 e vence dia 10: compra em 01/10 entra no próximo ciclo (vence 10/11); janela de Out: 01/09..30/09
+  const closeDay1 = calculateCreditCardInvoiceDates('2026-10-01', 1, 10, 0);
+  assert.equal(closeDay1.closingDateStr, '2026-11-01');
+  assert.equal(closeDay1.dueDateStr, '2026-11-10');
+  const winClose1 = getCreditCardInvoiceWindow(2026, 10, 1, 10);
+  assert.equal(winClose1.startStr, '2026-10-01');
+  assert.equal(winClose1.endStr, '2026-10-31');
+
   // Janela de fatura para vencimento Maio/2026 (month=4) no Cartão A (fecha 25, vence 5)
   const winMay = getCreditCardInvoiceWindow(2026, 4, 25, 5);
-  assert.equal(winMay.startStr, '2026-03-26');
-  assert.equal(winMay.endStr, '2026-04-25');
+  assert.equal(winMay.startStr, '2026-03-25');
+  assert.equal(winMay.endStr, '2026-04-24');
   assert.equal(winMay.dueStr, '2026-05-05');
 });
 
@@ -332,12 +366,19 @@ test('Cenário 7: Meses de 28, 29 (bissexto), 30 e 31 dias sem drift de dia', ()
   assert.equal(a4.dueDateStr, '2026-04-30');
 
   // Caso B: Cartão fecha 31, vence 31 (dueDay <= closingDay -> vence no mês seguinte ao fechamento)
+  // Compra em 31/01 (dia >= fechamento 31) -> fecha 28/02 -> vence 31/03
   const b1 = calculateCreditCardInvoiceDates('2026-01-31', 31, 31, 0);
   const b2 = calculateCreditCardInvoiceDates('2026-01-31', 31, 31, 1);
   const b3 = calculateCreditCardInvoiceDates('2026-01-31', 31, 31, 2);
-  assert.equal(b1.dueDateStr, '2026-02-28');
-  assert.equal(b2.dueDateStr, '2026-03-31');
-  assert.equal(b3.dueDateStr, '2026-04-30');
+  assert.equal(b1.closingDateStr, '2026-02-28');
+  assert.equal(b1.dueDateStr, '2026-03-31');
+  assert.equal(b2.dueDateStr, '2026-04-30');
+  assert.equal(b3.dueDateStr, '2026-05-31');
+
+  // Compra em 30/01 (antes do fechamento 31) -> fecha 31/01 -> vence 28/02
+  const bBefore = calculateCreditCardInvoiceDates('2026-01-30', 31, 31, 0);
+  assert.equal(bBefore.closingDateStr, '2026-01-31');
+  assert.equal(bBefore.dueDateStr, '2026-02-28');
 
   // Ano bissexto 2024: fevereiro tem 29 dias
   const leapFeb = calculateCreditCardInvoiceDates('2024-01-20', 25, 31, 1);
@@ -609,4 +650,226 @@ test('Cenário 12: Compatibilidade retroativa com registros legados sem novos ca
   assert.equal(resolved.consolidatedStatus, 'parcial');
   assert.equal(resolved.paidCount, 1);
   assert.equal(resolved.pendingCount, 1);
+});
+
+test('Cenário 13: Divisão livre de valores e abatimento individual por responsável em conta e cartão', () => {
+  const accounts = makeAccounts();
+  const nubank = accounts[2]; // limite 5000
+
+  // Compra líquida de R$ 1.000 dividida 700 / 300 com João já pago e Maria pendente
+  const liquidSplitTx: FinancialTransaction = {
+    id: 1001,
+    description: 'Aluguel Compartilhado',
+    amount: 1000,
+    type: 'despesa',
+    category_id: 2,
+    account_id: 10, // Conta Corrente (inicial 2000)
+    date: '2026-05-10',
+    due_date: '2026-05-10',
+    status: 'pendente', // ainda falta a parte da Maria!
+    splits: [
+      { name: 'João', amount: 700, status: 'pago' },
+      { name: 'Maria', amount: 300, status: 'pendente' },
+    ],
+  };
+
+  const liquidPart = getTransactionPaidAndPending(liquidSplitTx);
+  assert.equal(liquidPart.paid, 700);
+  assert.equal(liquidPart.pending, 300);
+  assert.equal(liquidPart.isPartiallyPaid, true);
+
+  // Compra no cartão de R$ 1.000 dividida 500 / 500 com João já pago e Maria pendente
+  const cardSplitTx: FinancialTransaction = {
+    id: 1002,
+    description: 'Passagem Aérea',
+    amount: 1000,
+    type: 'despesa',
+    category_id: 3,
+    account_id: nubank.id,
+    date: '2026-04-20',
+    due_date: '2026-05-05',
+    status: 'pendente',
+    splits: [
+      { name: 'João', amount: 500, status: 'pago' },
+      { name: 'Maria', amount: 500, status: 'pendente' },
+    ],
+  };
+
+  const cardPart = getTransactionPaidAndPending(cardSplitTx);
+  assert.equal(cardPart.paid, 500);
+  assert.equal(cardPart.pending, 500);
+  assert.equal(cardPart.isPartiallyPaid, true);
+
+  const dash = computeFinancialDashboard({
+    transactions: [liquidSplitTx, cardSplitTx],
+    accounts,
+    categories,
+    month: 4,
+    year: 2026,
+  });
+
+  // Despesa total do mês = 2000; pago = 700 + 500 = 1200; pendente = 300 + 500 = 800
+  assert.equal(dash.month_expense, 2000);
+  assert.equal(dash.month_expense_paid, 1200);
+  assert.equal(dash.month_expense_pending, 800);
+
+  // Conta Corrente abate apenas os 700 já pagos (2000 - 700 = 1300)
+  const ccSummary = dash.accounts_summary.find((a) => a.id === 10)!;
+  assert.equal(ccSummary.balance, 1300);
+
+  // Cartão abate os 500 pagos de João: fatura e limite pendentes = 500
+  const cardSummary = dash.accounts_summary.find((a) => a.id === nubank.id)!;
+  assert.equal(cardSummary.invoice_total, 1000);
+  assert.equal(cardSummary.invoice_paid, 500);
+  assert.equal(cardSummary.invoice_pending, 500);
+  assert.equal(cardSummary.credit_used, 500);
+  assert.equal(cardSummary.credit_available, 4500);
+
+  // Responsáveis: João quitado (1200 pago, 0 pendente), Maria pendente (0 pago, 800 pendente)
+  const joao = dash.responsibility_details.find((r) => r.name === 'João')!;
+  const maria = dash.responsibility_details.find((r) => r.name === 'Maria')!;
+  assert.equal(joao.paid, 1200);
+  assert.equal(joao.pending, 0);
+  assert.equal(maria.paid, 0);
+  assert.equal(maria.pending, 800);
+});
+
+test('Cenário 14: Status consolidado da compra (Pendente -> Parcial -> Quitada) e competência líquida com data original preservada', () => {
+  const accounts = makeAccounts();
+  const cc = accounts[0]; // Conta Corrente
+
+  const liquidInstallments = makeInstallmentSeries({
+    baseId: 1100,
+    description: 'Curso Anual',
+    totalAmount: 1200,
+    totalInstallments: 4,
+    purchaseDate: '2026-01-15',
+    account: cc,
+  });
+
+  // Todas as parcelas preservam a data original da compra (2026-01-15), mas cada due_date avança mensalmente
+  assert.deepEqual(
+    liquidInstallments.map((t) => ({ date: t.date, due_date: t.due_date })),
+    [
+      { date: '2026-01-15', due_date: '2026-01-15' },
+      { date: '2026-01-15', due_date: '2026-02-15' },
+      { date: '2026-01-15', due_date: '2026-03-15' },
+      { date: '2026-01-15', due_date: '2026-04-15' },
+    ]
+  );
+
+  // Competência mensal de cada parcela líquida cai no mês do seu due_date
+  assert.deepEqual(getTransactionCompetence(liquidInstallments[0], cc), { year: 2026, month: 0 });
+  assert.deepEqual(getTransactionCompetence(liquidInstallments[1], cc), { year: 2026, month: 1 });
+  assert.deepEqual(getTransactionCompetence(liquidInstallments[2], cc), { year: 2026, month: 2 });
+  assert.deepEqual(getTransactionCompetence(liquidInstallments[3], cc), { year: 2026, month: 3 });
+
+  // Status inicial: pendente
+  let map = buildPurchaseGroupSummaryMap(liquidInstallments);
+  assert.equal(map.get(1100)?.consolidatedStatus, 'pendente');
+
+  // Pagando 1 parcela: consolidado = parcial (1/4), sem quitar as demais
+  liquidInstallments[0].status = 'pago';
+  map = buildPurchaseGroupSummaryMap(liquidInstallments);
+  assert.equal(map.get(1100)?.consolidatedStatus, 'parcial');
+  assert.equal(map.get(1103)?.consolidatedStatus, 'parcial');
+  assert.equal(map.get(1103)?.paidCount, 1);
+  assert.equal(map.get(1103)?.pendingCount, 3);
+
+  // Pagando todas as 4 parcelas: consolidado = quitada
+  liquidInstallments.forEach((t) => {
+    t.status = 'pago';
+  });
+  map = buildPurchaseGroupSummaryMap(liquidInstallments);
+  assert.equal(map.get(1100)?.consolidatedStatus, 'quitada');
+  assert.equal(map.get(1103)?.consolidatedStatus, 'quitada');
+});
+
+test('Cenário 15: Cartão de crédito configurado para vencer na data da compra', () => {
+  const cardDueOnPurchase: FinancialAccount = {
+    id: 30,
+    name: 'Cartão Direto',
+    type: 'credito',
+    initial_balance: 2000,
+    credit_limit: 2000,
+    closing_day: null,
+    due_day: null,
+    due_on_purchase: true,
+  };
+  const legacyCardNullDays: FinancialAccount = {
+    id: 31,
+    name: 'Cartão Sem Dia Fixo',
+    type: 'credito',
+    initial_balance: 1000,
+    credit_limit: 1000,
+    closing_day: null,
+    due_day: null,
+  };
+  const regularCard: FinancialAccount = {
+    id: 32,
+    name: 'Cartão Tradicional',
+    type: 'credito',
+    initial_balance: 1000,
+    credit_limit: 1000,
+    closing_day: 25,
+    due_day: 5,
+  };
+
+  assert.equal(isCardDueOnPurchaseDate(cardDueOnPurchase), true);
+  assert.equal(isCardDueOnPurchaseDate(legacyCardNullDays), true);
+  assert.equal(isCardDueOnPurchaseDate(regularCard), false);
+
+  // Compra única em 29/11/2026 sem due_date explícito deve cair na competência de Nov/2026 (month=10)
+  const singleTx: FinancialTransaction = {
+    id: 1200,
+    description: 'Farmácia',
+    amount: 180,
+    type: 'despesa',
+    category_id: 2,
+    account_id: 30,
+    date: '2026-11-29',
+    due_date: '2026-11-29',
+    status: 'pendente',
+  };
+  assert.deepEqual(getTransactionCompetence(singleTx, cardDueOnPurchase), { year: 2026, month: 10 });
+
+  // Compra parcelada em 2x em 29/11/2026 sem due_date cai em Nov/2026 e Dez/2026
+  const inst1: FinancialTransaction = {
+    id: 1201,
+    description: 'Tênis',
+    amount: 250,
+    type: 'despesa',
+    category_id: 3,
+    account_id: 30,
+    date: '2026-11-29',
+    status: 'pendente',
+    is_installment: true,
+    installment_number: 1,
+    total_installments: 2,
+    parent_transaction_id: null,
+  };
+  const inst2: FinancialTransaction = {
+    ...inst1,
+    id: 1202,
+    installment_number: 2,
+    parent_transaction_id: 1201,
+  };
+
+  assert.deepEqual(getTransactionCompetence(inst1, cardDueOnPurchase), { year: 2026, month: 10 });
+  assert.deepEqual(getTransactionCompetence(inst2, cardDueOnPurchase), { year: 2026, month: 11 });
+
+  const dashNov = computeFinancialDashboard({
+    transactions: [singleTx, inst1, inst2],
+    accounts: [cardDueOnPurchase],
+    categories,
+    month: 10,
+    year: 2026,
+  });
+
+  const accSum = dashNov.accounts_summary.find((a) => a.id === 30)!;
+  assert.equal(accSum.due_on_purchase, true);
+  assert.equal(accSum.invoice_due_date, null);
+  assert.equal(accSum.invoice_total, 430); // 180 + 250 (1ª parcela)
+  assert.equal(accSum.credit_used, 680); // 180 + 250 + 250
+  assert.equal(accSum.credit_available, 1320);
 });

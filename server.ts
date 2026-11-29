@@ -9,11 +9,14 @@ import {
   normalizeDateStr,
   addMonthsPreservingDay,
   calculateCreditCardInvoiceDates,
+  isCardDueOnPurchaseDate,
   doesTransactionBelongToCompetence,
   distributeInstallmentsCents,
   distributeSplitsCents,
   resolvePurchaseGroup,
   getAccountCreditLimit,
+  getTransactionPaidAndPending,
+  parseSplitsSafe,
   computeFinancialDashboard,
 } from "./src/lib/financeMath";
 
@@ -712,7 +715,7 @@ app.get("/api/config", (req, res) => {
   };
 
   const FIN_OPTIONAL_TX_COLS = ['gross_amount', 'discount_amount', 'is_transfer', 'transfer_account_id', 'transfer_group_id'];
-  const FIN_OPTIONAL_ACC_COLS = ['credit_limit'];
+  const FIN_OPTIONAL_ACC_COLS = ['credit_limit', 'due_on_purchase'];
 
   const stripKeys = (obj: Record<string, any>, keys: string[]) => {
     const copy: Record<string, any> = {};
@@ -747,7 +750,14 @@ app.get("/api/config", (req, res) => {
       .eq("user_id", userId);
   };
 
-  const recalculateCardPendingDueDates = async (userId: string, cardId: any, closingDay: number, dueDay: number, mode: 'pending' | 'all' = 'pending') => {
+  const recalculateCardPendingDueDates = async (
+    userId: string,
+    cardId: any,
+    closingDay: number | null,
+    dueDay: number | null,
+    dueOnPurchase: boolean = false,
+    mode: 'pending' | 'all' = 'pending'
+  ) => {
     const { data: cardTxs, error } = await supabase
       .from("financial_transactions")
       .select("*")
@@ -761,11 +771,13 @@ app.get("/api/config", (req, res) => {
       const group = resolvePurchaseGroup(tx, cardTxs);
       const anchorDate = group.purchaseDate || normalizeDateStr(tx.date);
       const instOffset = tx.is_installment ? Math.max(0, Number(tx.installment_number || 1) - 1) : 0;
-      const info = calculateCreditCardInvoiceDates(anchorDate, closingDay, dueDay, instOffset);
-      if (info.dueDateStr && info.dueDateStr !== normalizeDateStr(tx.due_date)) {
+      const targetDueStr = dueOnPurchase
+        ? addMonthsPreservingDay(anchorDate, instOffset)
+        : calculateCreditCardInvoiceDates(anchorDate, Number(closingDay || 1), Number(dueDay || 10), instOffset).dueDateStr;
+      if (targetDueStr && targetDueStr !== normalizeDateStr(tx.due_date)) {
         const { error: uErr } = await supabase
           .from("financial_transactions")
-          .update({ due_date: info.dueDateStr })
+          .update({ due_date: targetDueStr })
           .eq("id", tx.id)
           .eq("user_id", userId);
         if (!uErr) updatedCount++;
@@ -783,6 +795,7 @@ app.get("/api/config", (req, res) => {
       const normalized = (data || []).map((acc: any) => ({
         ...acc,
         credit_limit: acc.type === 'credito' ? getAccountCreditLimit(acc) : (acc.credit_limit ?? null),
+        due_on_purchase: acc.type === 'credito' ? isCardDueOnPurchaseDate(acc) : false,
       }));
       res.json(normalized);
     } catch (err: any) {
@@ -793,17 +806,19 @@ app.get("/api/config", (req, res) => {
   app.post("/api/finance/accounts", async (req, res) => {
     try {
       const user = (req as any).user;
-      const { name, initial_balance, credit_limit, type, closing_day, due_day } = req.body;
+      const { name, initial_balance, credit_limit, type, closing_day, due_day, due_on_purchase } = req.body;
       const cleanLimit = credit_limit !== undefined && credit_limit !== '' && credit_limit !== null
         ? Number(credit_limit)
         : Number(initial_balance || 0);
+      const isDueOnPurchase = type === 'credito' && (Boolean(due_on_purchase) || (!closing_day && !due_day));
       const insertPayload: any = {
         name,
         initial_balance: type === 'credito' ? cleanLimit : Number(initial_balance || 0),
         credit_limit: type === 'credito' ? cleanLimit : null,
         type,
-        closing_day: type === 'credito' && closing_day ? Math.max(1, Math.min(31, Number(closing_day))) : null,
-        due_day: type === 'credito' && due_day ? Math.max(1, Math.min(31, Number(due_day))) : null,
+        closing_day: type === 'credito' && !isDueOnPurchase && closing_day ? Math.max(1, Math.min(31, Number(closing_day))) : null,
+        due_day: type === 'credito' && !isDueOnPurchase && due_day ? Math.max(1, Math.min(31, Number(due_day))) : null,
+        due_on_purchase: type === 'credito' ? isDueOnPurchase : false,
         user_id: user.id
       };
 
@@ -815,6 +830,9 @@ app.get("/api/config", (req, res) => {
       res.json({
         ...result.data,
         credit_limit: result.data?.type === 'credito' ? getAccountCreditLimit(result.data) : null,
+        due_on_purchase: result.data?.type === 'credito'
+          ? isCardDueOnPurchaseDate({ ...result.data, due_on_purchase: isDueOnPurchase })
+          : false,
       });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
@@ -824,7 +842,7 @@ app.get("/api/config", (req, res) => {
   app.put("/api/finance/accounts/:id", async (req, res) => {
     try {
       const user = (req as any).user;
-      const { name, initial_balance, credit_limit, type, closing_day, due_day } = req.body;
+      const { name, initial_balance, credit_limit, type, closing_day, due_day, due_on_purchase } = req.body;
 
       const { data: oldAcc } = await supabase
         .from("financial_accounts")
@@ -837,8 +855,9 @@ app.get("/api/config", (req, res) => {
         ? Number(credit_limit)
         : Number(initial_balance ?? oldAcc?.credit_limit ?? oldAcc?.initial_balance ?? 0);
 
-      const cleanClosing = type === 'credito' && closing_day ? Math.max(1, Math.min(31, Number(closing_day))) : null;
-      const cleanDue = type === 'credito' && due_day ? Math.max(1, Math.min(31, Number(due_day))) : null;
+      const isDueOnPurchase = type === 'credito' && (Boolean(due_on_purchase) || (!closing_day && !due_day));
+      const cleanClosing = type === 'credito' && !isDueOnPurchase && closing_day ? Math.max(1, Math.min(31, Number(closing_day))) : null;
+      const cleanDue = type === 'credito' && !isDueOnPurchase && due_day ? Math.max(1, Math.min(31, Number(due_day))) : null;
 
       const updatePayload: any = {
         name,
@@ -847,6 +866,7 @@ app.get("/api/config", (req, res) => {
         type,
         closing_day: cleanClosing,
         due_day: cleanDue,
+        due_on_purchase: type === 'credito' ? isDueOnPurchase : false,
       };
 
       let result = await supabase
@@ -866,15 +886,23 @@ app.get("/api/config", (req, res) => {
       if (result.error) return res.status(500).json(result.error);
 
       let recalculatedDueDates = 0;
+      const oldWasDueOnPurchase = isCardDueOnPurchaseDate(oldAcc);
       if (
         type === 'credito' &&
-        cleanClosing &&
-        cleanDue &&
-        (Number(oldAcc?.closing_day) !== cleanClosing ||
-          Number(oldAcc?.due_day) !== cleanDue ||
+        (isDueOnPurchase || (cleanClosing && cleanDue)) &&
+        (oldWasDueOnPurchase !== isDueOnPurchase ||
+          (oldAcc?.closing_day ?? null) !== cleanClosing ||
+          (oldAcc?.due_day ?? null) !== cleanDue ||
           oldAcc?.type !== 'credito')
       ) {
-        recalculatedDueDates = await recalculateCardPendingDueDates(user.id, req.params.id, cleanClosing, cleanDue, 'pending');
+        recalculatedDueDates = await recalculateCardPendingDueDates(
+          user.id,
+          req.params.id,
+          cleanClosing,
+          cleanDue,
+          isDueOnPurchase,
+          'pending'
+        );
       }
 
       res.json({ success: true, recalculated_due_dates: recalculatedDueDates });
@@ -974,7 +1002,8 @@ app.get("/api/config", (req, res) => {
         account = accData;
       }
 
-      const isCard = account?.type === 'credito' && account?.closing_day && account?.due_day;
+      const cardDueOnPurchase = isCardDueOnPurchaseDate(account);
+      const isCard = account?.type === 'credito' && !cardDueOnPurchase && account?.closing_day && account?.due_day;
 
       if (is_installment && count > 1) {
         const installmentAmounts = distributeInstallmentsCents(parsedNetAmount, count);
@@ -982,6 +1011,9 @@ app.get("/api/config", (req, res) => {
         const installmentSplits = distributeSplitsCents(splits || [], count, undefined, true);
 
         const computeDueForIndex = (idx0: number) => {
+          if (cardDueOnPurchase) {
+            return addMonthsPreservingDay(cleanDate, idx0);
+          }
           if (isCard) {
             return calculateCreditCardInvoiceDates(
               cleanDate,
@@ -990,10 +1022,8 @@ app.get("/api/config", (req, res) => {
               idx0
             ).dueDateStr;
           }
-          if (due_date) {
-            return addMonthsPreservingDay(normalizeDateStr(due_date), idx0);
-          }
-          return null;
+          const baseDue = due_date ? normalizeDateStr(due_date) : cleanDate;
+          return addMonthsPreservingDay(baseDue, idx0);
         };
 
         const firstRow: any = {
@@ -1031,7 +1061,8 @@ app.get("/api/config", (req, res) => {
             type,
             category_id: catId,
             account_id: accId,
-            date: addMonthsPreservingDay(cleanDate, i - 1),
+            // Preserve the original purchase date across ALL installments; due_date advances monthly
+            date: cleanDate,
             due_date: computeDueForIndex(i - 1),
             status: 'pendente',
             user_id: user.id,
@@ -1050,8 +1081,10 @@ app.get("/api/config", (req, res) => {
 
         return res.json(firstInstallment);
       } else {
-        let calculatedDueDate = due_date ? normalizeDateStr(due_date) : null;
-        if (!calculatedDueDate && isCard) {
+        let calculatedDueDate = due_date ? normalizeDateStr(due_date) : cleanDate;
+        if (cardDueOnPurchase) {
+          calculatedDueDate = cleanDate;
+        } else if (isCard) {
           calculatedDueDate = calculateCreditCardInvoiceDates(
             cleanDate,
             Number(account.closing_day),
@@ -1060,12 +1093,17 @@ app.get("/api/config", (req, res) => {
           ).dueDateStr;
         }
 
-        const singleStatus = status === 'pendente' ? 'pendente' : 'pago';
-        const cleanSplits = (Array.isArray(splits) ? splits : []).map((s: any) => ({
-          name: String(s.name || '').trim(),
-          amount: round2(Number(s.amount || 0)),
-          status: s.status === 'pago' ? 'pago' : 'pendente',
-        }));
+        const cleanSplits = parseSplitsSafe(splits);
+        let singleStatus: 'pago' | 'pendente' = status === 'pendente' ? 'pendente' : 'pago';
+        if (cleanSplits.length > 0) {
+          const hasPendingSplit = cleanSplits.some((s) => s.status !== 'pago');
+          const paidSplitsSum = round2(cleanSplits.reduce((s, sp) => s + (sp.status === 'pago' ? sp.amount : 0), 0));
+          if (hasPendingSplit) {
+            singleStatus = 'pendente';
+          } else if (paidSplitsSum >= parsedNetAmount - 0.05) {
+            singleStatus = 'pago';
+          }
+        }
 
         const singleRow: any = {
           description,
@@ -1270,9 +1308,12 @@ app.get("/api/config", (req, res) => {
         const targetAccId = updateData.account_id !== undefined ? updateData.account_id : currentTx.account_id;
         const targetDate = normalizeDateStr(updateData.date !== undefined ? updateData.date : currentTx.date);
 
+        if (updateData.date !== undefined) {
+          updateData.date = targetDate;
+        }
+
         if (
           (updateData.account_id !== undefined || updateData.date !== undefined) &&
-          updateData.due_date === undefined &&
           targetAccId
         ) {
           const { data: accData } = await supabase
@@ -1281,9 +1322,11 @@ app.get("/api/config", (req, res) => {
             .eq("id", targetAccId)
             .eq("user_id", user.id)
             .single();
-          if (accData?.type === 'credito' && accData.closing_day && accData.due_day) {
+          if (accData?.type === 'credito' && isCardDueOnPurchaseDate(accData)) {
             const instOffset = currentTx.is_installment ? Math.max(0, Number(currentTx.installment_number || 1) - 1) : 0;
-            // If only this single installment's date or account moved, compute directly with offset 0 from targetDate when date was changed for non-installment or offset from anchor when installment
+            updateData.due_date = addMonthsPreservingDay(targetDate, instOffset);
+          } else if (accData?.type === 'credito' && accData.closing_day && accData.due_day) {
+            const instOffset = currentTx.is_installment ? Math.max(0, Number(currentTx.installment_number || 1) - 1) : 0;
             const invInfo = calculateCreditCardInvoiceDates(
               targetDate,
               Number(accData.closing_day),
@@ -1291,7 +1334,13 @@ app.get("/api/config", (req, res) => {
               currentTx.is_installment && updateData.date === undefined ? instOffset : 0
             );
             updateData.due_date = invInfo.dueDateStr;
+          } else if (accData && accData.type !== 'credito' && updateData.due_date === undefined) {
+            updateData.due_date = targetDate;
           }
+        }
+
+        if (updateData.splits !== undefined) {
+          updateData.splits = parseSplitsSafe(updateData.splits);
         }
 
         if (updateData.amount !== undefined) {
@@ -1354,7 +1403,8 @@ app.get("/api/config", (req, res) => {
           .single();
         targetAccount = accData;
       }
-      const isCard = targetAccount?.type === 'credito' && targetAccount?.closing_day && targetAccount?.due_day;
+      const cardDueOnPurchase = isCardDueOnPurchaseDate(targetAccount);
+      const isCard = targetAccount?.type === 'credito' && !cardDueOnPurchase && targetAccount?.closing_day && targetAccount?.due_day;
 
       // Determine anchor date: for 'all', updateData.date IS installment #1's purchase date; for 'future', updateData.date is currentTx's date
       const baseAnchorDate =
@@ -1395,15 +1445,19 @@ app.get("/api/config", (req, res) => {
       const anchorSibling = targetSiblings[0] || currentTx;
       const groupParentId = anchorSibling.id;
 
-      const computeDateForIdx = (idx: number) => {
-        if (effectiveScope === 'all') {
-          return addMonthsPreservingDay(baseAnchorDate, idx);
-        }
-        const sibInstNum = Number(targetSiblings[idx]?.installment_number || currentInstNum + idx);
-        return addMonthsPreservingDay(baseAnchorDate, sibInstNum - currentInstNum);
+      const computeDateForIdx = (_idx: number) => {
+        // Always preserve original purchase date on all installments when editing the full purchase
+        return baseAnchorDate;
       };
 
       const computeDueForIdx = (idx: number, sibDate: string, prevDue?: string | null) => {
+        if (cardDueOnPurchase) {
+          if (effectiveScope === 'all') {
+            return targetCount > 1 ? addMonthsPreservingDay(baseAnchorDate, idx) : baseAnchorDate;
+          }
+          const sibInstNum = Number(targetSiblings[idx]?.installment_number || currentInstNum + idx);
+          return addMonthsPreservingDay(baseAnchorDate, sibInstNum - 1);
+        }
         if (isCard) {
           if (effectiveScope === 'all') {
             return calculateCreditCardInvoiceDates(
@@ -1414,19 +1468,19 @@ app.get("/api/config", (req, res) => {
             ).dueDateStr;
           }
           const sibInstNum = Number(targetSiblings[idx]?.installment_number || currentInstNum + idx);
-          const inferredPurchaseDate = addMonthsPreservingDay(baseAnchorDate, -(currentInstNum - 1));
           return calculateCreditCardInvoiceDates(
-            inferredPurchaseDate,
+            baseAnchorDate,
             Number(targetAccount.closing_day),
             Number(targetAccount.due_day),
             sibInstNum - 1
           ).dueDateStr;
         }
-        if (updateData.due_date) {
-          const offset = effectiveScope === 'all' ? idx : Number(targetSiblings[idx]?.installment_number || currentInstNum + idx) - currentInstNum;
-          return addMonthsPreservingDay(normalizeDateStr(updateData.due_date), offset);
+        const baseDue = updateData.due_date ? normalizeDateStr(updateData.due_date) : baseAnchorDate;
+        if (effectiveScope === 'all') {
+          return targetCount > 1 ? addMonthsPreservingDay(baseDue, idx) : baseDue;
         }
-        return prevDue ?? sibDate;
+        const offset = Number(targetSiblings[idx]?.installment_number || currentInstNum + idx) - currentInstNum;
+        return addMonthsPreservingDay(baseDue || prevDue || sibDate, offset);
       };
 
       const keepCount = Math.min(targetCount, targetSiblings.length);
@@ -1459,7 +1513,7 @@ app.get("/api/config", (req, res) => {
         const newSibDate = updateData.date !== undefined || effectiveScope === 'all' ? computeDateForIdx(idx) : normalizeDateStr(sib.date);
         patch.date = newSibDate;
 
-        if (isCard || updateData.due_date !== undefined || updateData.date !== undefined || updateData.account_id !== undefined) {
+        if (isCard || effectiveScope === 'all' || updateData.due_date !== undefined || updateData.date !== undefined || updateData.account_id !== undefined) {
           patch.due_date = computeDueForIdx(idx, newSibDate, sib.due_date);
         }
 
@@ -1479,9 +1533,14 @@ app.get("/api/config", (req, res) => {
         }
 
         // Preserve existing payment status on kept installments when editing an installment purchase;
-        // if converted to single (targetCount === 1) or converting 1x -> Nx, rule 8 handles new installments as pendente.
+        // if converted 1x -> Nx, kept #1 keeps its status and new installments start pendente;
+        // if converted Nx -> 1x, only paid if ALL installments were effectively paid.
         if (convertingSingleToInstallments) {
           patch.status = idx === 0 && sib.status === 'pago' ? 'pago' : 'pendente';
+        } else if (wasInstallment && effectiveScope === 'all' && targetCount === 1) {
+          const allSiblingsPaid = allSiblings.every((s: any) => s.status === 'pago');
+          const hasPendingSplit = Array.isArray(patch.splits) && patch.splits.some((sp: any) => sp.status !== 'pago');
+          patch.status = allSiblingsPaid && !hasPendingSplit ? 'pago' : 'pendente';
         }
 
         const { error: uErr } = await safeUpdateFinTransaction(sib.id, user.id, patch);
@@ -1631,12 +1690,14 @@ app.get("/api/config", (req, res) => {
 
       let totalUpdated = 0;
       for (const card of cards || []) {
-        if (card.closing_day && card.due_day) {
+        const cardDueOnPurchase = isCardDueOnPurchaseDate(card);
+        if (cardDueOnPurchase || (card.closing_day && card.due_day)) {
           totalUpdated += await recalculateCardPendingDueDates(
             user.id,
             card.id,
-            Number(card.closing_day),
-            Number(card.due_day),
+            card.closing_day ? Number(card.closing_day) : null,
+            card.due_day ? Number(card.due_day) : null,
+            cardDueOnPurchase,
             mode
           );
         }
@@ -1690,7 +1751,8 @@ app.get("/api/config", (req, res) => {
         if (belongs && t.status !== 'pago') {
           invoiceItemsToPay.push(t);
           if (t.type === 'despesa') {
-            totalAmountToPay = round2(totalAmountToPay + Number(t.amount || 0));
+            const { pending } = getTransactionPaidAndPending(t);
+            totalAmountToPay = round2(totalAmountToPay + pending);
           } else {
             totalAmountToPay = round2(totalAmountToPay - Number(t.amount || 0));
           }
@@ -1702,7 +1764,7 @@ app.get("/api/config", (req, res) => {
       }
 
       for (const tx of invoiceItemsToPay) {
-        const updatedSplits = (tx.splits || []).map((s: any) => ({ ...s, status: 'pago' }));
+        const updatedSplits = parseSplitsSafe(tx.splits).map((s) => ({ ...s, status: 'pago' as const }));
         await supabase
           .from("financial_transactions")
           .update({ status: 'pago', splits: updatedSplits })
@@ -1768,23 +1830,68 @@ app.get("/api/config", (req, res) => {
     }
   });
 
-  // Controlled Reset of Operational Financial Data
+  /**
+   * Isolated, user-scoped cleanup exclusively for the Financeiro module.
+   * NEVER touches other modules (Chácara, Acadêmico, Pessoal, Trabalho, Clientes, Contas Fixas globais).
+   */
+  const clearFinancialModuleData = async (
+    userId: string,
+    mode: 'transactions_only' | 'full' = 'transactions_only'
+  ) => {
+    if (!userId) {
+      throw new Error("Missing userId for financial module cleanup");
+    }
+
+    // 1. Delete child installments first, then all remaining financial transactions of this user
+    const childDel = await supabase
+      .from("financial_transactions")
+      .delete()
+      .eq("user_id", userId)
+      .not("parent_transaction_id", "is", null);
+    if (childDel.error) throw childDel.error;
+
+    const txDel = await supabase
+      .from("financial_transactions")
+      .delete()
+      .eq("user_id", userId);
+    if (txDel.error) throw txDel.error;
+
+    // 2. If full module cleanup was explicitly requested, also remove accounts/cards, categories and responsibles of this user
+    if (mode === 'full') {
+      const [accDel, catDel, respDel] = await Promise.all([
+        supabase.from("financial_accounts").delete().eq("user_id", userId),
+        supabase.from("financial_categories").delete().eq("user_id", userId),
+        supabase.from("financial_responsibles").delete().eq("user_id", userId),
+      ]);
+      if (accDel.error) throw accDel.error;
+      if (catDel.error) throw catDel.error;
+      if (respDel.error) throw respDel.error;
+    }
+
+    return { mode };
+  };
+
+  // Controlled Reset exclusively for Financial Module Data (requires explicit confirmation)
   app.post("/api/finance/reset", async (req, res) => {
     try {
       const user = (req as any).user;
-      const { confirm } = req.body;
-      if (!confirm) {
-        return res.status(400).json({ error: "Confirmation required" });
+      const { confirm, confirmation_code, mode } = req.body || {};
+      if (confirm !== true || confirmation_code !== 'LIMPAR_FINANCEIRO') {
+        return res.status(400).json({
+          error: "Confirmação explícita obrigatória (confirm: true e confirmation_code: 'LIMPAR_FINANCEIRO')."
+        });
       }
 
-      console.log(`[FINANCE RESET] Initiated by user ${user.id}`);
-      await supabase.from("financial_transactions").delete().eq("user_id", user.id).not("parent_transaction_id", "is", null);
-      await supabase.from("financial_transactions").delete().eq("user_id", user.id);
-      await supabase.from("fixed_bill_payments").delete().neq("id", "00000000-0000-0000-0000-000000000000");
+      const cleanupMode: 'transactions_only' | 'full' = mode === 'full' ? 'full' : 'transactions_only';
+      console.log(`[FINANCE RESET] Initiated by user ${user.id} (mode=${cleanupMode})`);
+      await clearFinancialModuleData(user.id, cleanupMode);
 
       res.json({
         success: true,
-        message: "Módulo financeiro reinicializado com sucesso! Todos os lançamentos operacionais foram removidos, mantendo suas contas, cartões e categorias intactos."
+        mode: cleanupMode,
+        message: cleanupMode === 'full'
+          ? "Limpeza completa do módulo Financeiro concluída (lançamentos, parcelas, contas, cartões, categorias e responsáveis removidos). Os demais módulos permaneceram intactos."
+          : "Lançamentos, faturas e parcelas do módulo Financeiro removidos com sucesso. Contas, cartões, categorias e demais módulos permaneceram intactos."
       });
     } catch (err: any) {
       console.error("Error in /api/finance/reset:", err);
