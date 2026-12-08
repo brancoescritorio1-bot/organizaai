@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   FinancialAccount,
   FinancialCategory,
+  FinancialPurchaseAllocation,
   FinancialTransaction,
 } from '../../types';
 import {
@@ -13,6 +14,7 @@ import {
   COMPOSITE_PARENT_MARKER,
   COMPOSITE_PART_PREFIX,
   computeFinancialDashboard,
+  distributeAllocationsMatrixCents,
   distributeByPercentagesCents,
   distributeInstallmentsCents,
   distributeSplitsCents,
@@ -901,8 +903,16 @@ function buildCompositePurchaseFixture(params: {
     installments: number;
     status?: 'pago' | 'pendente';
   }>;
+  allocations?: FinancialPurchaseAllocation[];
 }): FinancialTransaction[] {
   const accMap = new Map(params.accounts.map((a) => [a.id, a]));
+  const effectiveAllocations =
+    params.allocations && params.allocations.length > 0
+      ? params.allocations
+      : params.responsibles.length > 0
+      ? distributeAllocationsMatrixCents(params.responsibles, params.parts)
+      : [];
+
   const parentSplits = attachCompositeMetaToSplits(
     params.responsibles.map((r) => ({
       name: r.name,
@@ -916,6 +926,7 @@ function buildCompositePurchaseFixture(params: {
       discount_amount: 0,
       responsible_mode: params.responsibleMode || 'value',
       payment_parts: params.parts,
+      allocations: effectiveAllocations,
     }
   );
 
@@ -954,6 +965,16 @@ function buildCompositePurchaseFixture(params: {
     const childStatus: 'pago' | 'pendente' =
       acc?.type === 'credito' || instCount > 1 ? 'pendente' : (part.status || 'pendente');
 
+    const partAllocs = effectiveAllocations
+      .filter((a) => a.part_id === part.part_id && Number(a.amount || 0) > 0)
+      .map((a) => ({
+        name: a.responsible_name,
+        amount: round2(Number(a.amount || 0)),
+        status: childStatus,
+      }));
+    const partSplitSlices =
+      partAllocs.length > 0 ? distributeSplitsCents(partAllocs, instCount, undefined, false) : [];
+
     for (let idx = 0; idx < instCount; idx++) {
       let due = params.purchaseDate;
       if (dueOnPurchase) {
@@ -985,7 +1006,7 @@ function buildCompositePurchaseFixture(params: {
         installment_number: idx + 1,
         total_installments: instCount,
         parent_transaction_id: params.parentId,
-        splits: [],
+        splits: partSplitSlices[idx] || [],
         responsavel_pagamento: `${COMPOSITE_PART_PREFIX}${part.part_id}`,
         is_composite_parent: false,
         payment_method: part.payment_method,
@@ -1224,4 +1245,258 @@ test('Cenário 19: Marcar responsável como reembolsado em compra composta NÃO 
   assert.equal(maria.paid, 0);
   assert.equal(maria.pending, 300);
 });
+
+test('Cenário 20 (Matriz Cruzada 1, 6-8): 3 responsáveis x 2 cartões (Lara 300/100, Elaine 200/100, João 100/200), faturas e relatórios sem duplicação', () => {
+  const accounts: FinancialAccount[] = [
+    ...makeAccounts(),
+    {
+      id: 22,
+      name: 'Cartão 2',
+      type: 'credito',
+      initial_balance: 3000,
+      credit_limit: 3000,
+      closing_day: 25,
+      due_day: 5,
+    },
+  ];
+
+  const responsibles = [
+    { name: 'Lara', amount: 400, status: 'pendente' as const },
+    { name: 'Elaine', amount: 300, status: 'pendente' as const },
+    { name: 'João', amount: 300, status: 'pendente' as const },
+  ];
+  const parts = [
+    { part_id: 'part_1', payment_method: 'credito' as const, account_id: 20, amount: 600, installments: 1, status: 'pendente' as const },
+    { part_id: 'part_2', payment_method: 'credito' as const, account_id: 22, amount: 400, installments: 1, status: 'pendente' as const },
+  ];
+  const allocations: FinancialPurchaseAllocation[] = [
+    { responsible_name: 'Lara', part_id: 'part_1', payment_method: 'credito', account_id: 20, amount: 300 },
+    { responsible_name: 'Lara', part_id: 'part_2', payment_method: 'credito', account_id: 22, amount: 100 },
+    { responsible_name: 'Elaine', part_id: 'part_1', payment_method: 'credito', account_id: 20, amount: 200 },
+    { responsible_name: 'Elaine', part_id: 'part_2', payment_method: 'credito', account_id: 22, amount: 100 },
+    { responsible_name: 'João', part_id: 'part_1', payment_method: 'credito', account_id: 20, amount: 100 },
+    { responsible_name: 'João', part_id: 'part_2', payment_method: 'credito', account_id: 22, amount: 200 },
+  ];
+
+  // Validação positiva das 3 condições independentes
+  const okCheck = validatePurchaseDivisions({
+    netAmount: 1000,
+    responsibles,
+    paymentParts: parts,
+    allocations,
+    requirePayments: true,
+    requireAllocations: true,
+  });
+  assert.equal(okCheck.valid, true);
+  assert.equal(okCheck.allocationsSum, 1000);
+  assert.equal(okCheck.allocationsRemaining, 0);
+
+  // Bloqueio por divergência em linha da matriz (Lara soma 350 != 400, total matriz 950 != 1000)
+  const badRow = validatePurchaseDivisions({
+    netAmount: 1000,
+    responsibles,
+    paymentParts: parts,
+    allocations: allocations.map((a, idx) => (idx === 0 ? { ...a, amount: 250 } : a)),
+    requirePayments: true,
+    requireAllocations: true,
+  });
+  assert.equal(badRow.valid, false);
+  assert.ok(badRow.rowErrors['lara']);
+  assert.ok(badRow.colErrors['part_1']);
+
+  // Bloqueio mesmo quando total da matriz = 1000, mas linha/coluna não fecha (troca entre Elaine e João nos cartões)
+  const badCross = validatePurchaseDivisions({
+    netAmount: 1000,
+    responsibles,
+    paymentParts: parts,
+    allocations: [
+      { responsible_name: 'Lara', part_id: 'part_1', account_id: 20, amount: 300 },
+      { responsible_name: 'Lara', part_id: 'part_2', account_id: 22, amount: 100 },
+      { responsible_name: 'Elaine', part_id: 'part_1', account_id: 20, amount: 100 }, // soma Elaine=200 (meta 300!)
+      { responsible_name: 'Elaine', part_id: 'part_2', account_id: 22, amount: 100 },
+      { responsible_name: 'João', part_id: 'part_1', account_id: 20, amount: 200 },   // soma João=400 (meta 300!)
+      { responsible_name: 'João', part_id: 'part_2', account_id: 22, amount: 200 },
+    ],
+    requirePayments: true,
+    requireAllocations: true,
+  });
+  assert.equal(badCross.valid, false);
+  assert.equal(badCross.allocationsSum, 1000);
+  assert.ok(badCross.rowErrors['elaine']);
+  assert.ok(badCross.rowErrors['joão']);
+
+  const txs = buildCompositePurchaseFixture({
+    parentId: 9000,
+    description: 'Compra Supermercado Matriz',
+    netAmount: 1000,
+    purchaseDate: '2026-04-10',
+    categoryId: 2,
+    accounts,
+    responsibles,
+    parts,
+    allocations,
+  });
+
+  // Filho Cartão 1 deve conter exatamente Lara 300, Elaine 200, João 100
+  const childC1 = txs.find((t) => t.account_id === 20)!;
+  const childC2 = txs.find((t) => t.account_id === 22)!;
+  assert.deepEqual(
+    parseSplitsSafe(childC1.splits).map((s) => ({ name: s.name, amount: s.amount })),
+    [
+      { name: 'Lara', amount: 300 },
+      { name: 'Elaine', amount: 200 },
+      { name: 'João', amount: 100 },
+    ]
+  );
+  // Filho Cartão 2 deve conter exatamente Lara 100, Elaine 100, João 200
+  assert.deepEqual(
+    parseSplitsSafe(childC2.splits).map((s) => ({ name: s.name, amount: s.amount })),
+    [
+      { name: 'Lara', amount: 100 },
+      { name: 'Elaine', amount: 100 },
+      { name: 'João', amount: 200 },
+    ]
+  );
+
+  // Dashboard em Abril (mês da compra): responsabilidade detalhada por cartão e método sem duplicidade
+  const dashApr = computeFinancialDashboard({
+    transactions: txs,
+    accounts,
+    categories,
+    month: 3,
+    year: 2026,
+  });
+  const laraApr = dashApr.responsibility_details.find((r) => r.name === 'Lara')!;
+  assert.equal(laraApr.total, 400);
+  assert.equal(laraApr.by_account?.['20']?.total, 300);
+  assert.equal(laraApr.by_account?.['22']?.total, 100);
+  assert.equal(dashApr.month_expense, 0); // parcelas do cartão vencem em Maio
+
+  // Dashboard em Maio (mês de vencimento dos dois cartões):
+  const dashMay = computeFinancialDashboard({
+    transactions: txs,
+    accounts,
+    categories,
+    month: 4,
+    year: 2026,
+  });
+  assert.equal(dashMay.month_expense, 1000);
+  assert.equal(dashMay.credit_card_total, 1000);
+  assert.equal(dashMay.payment_method_summary.find((m) => m.method === 'credito')?.total, 1000);
+
+  const c1Matrix = dashMay.card_responsibility_matrix.find((m) => m.account_id === 20)!;
+  const c2Matrix = dashMay.card_responsibility_matrix.find((m) => m.account_id === 22)!;
+  assert.equal(c1Matrix.total, 600);
+  assert.equal(c1Matrix.by_responsible['Lara'].total, 300);
+  assert.equal(c1Matrix.by_responsible['Elaine'].total, 200);
+  assert.equal(c1Matrix.by_responsible['João'].total, 100);
+  assert.equal(c2Matrix.total, 400);
+  assert.equal(c2Matrix.by_responsible['Lara'].total, 100);
+  assert.equal(c2Matrix.by_responsible['Elaine'].total, 100);
+  assert.equal(c2Matrix.by_responsible['João'].total, 200);
+});
+
+test('Cenário 21 (Matriz Cruzada 2-5): 2 responsáveis + 3 formas (Cartão+PIX+Dinheiro), 1 resp em 2 cartões, 1 cartão com 3 resps e parcelamento', () => {
+  const accounts: FinancialAccount[] = [
+    ...makeAccounts(),
+    {
+      id: 22,
+      name: 'Inter',
+      type: 'credito',
+      initial_balance: 3000,
+      credit_limit: 3000,
+      closing_day: 25,
+      due_day: 5,
+    },
+  ];
+
+  // A) 2 responsáveis (Lara 600, João 400) + 3 formas (PIX R$ 200, Dinheiro R$ 300, Cartão Nubank 2x R$ 500)
+  const alloc3Methods: FinancialPurchaseAllocation[] = [
+    { responsible_name: 'Lara', part_id: 'p_pix', payment_method: 'pix', account_id: 10, amount: 200 },
+    { responsible_name: 'Lara', part_id: 'p_din', payment_method: 'dinheiro', account_id: 11, amount: 100 },
+    { responsible_name: 'Lara', part_id: 'p_cc', payment_method: 'credito', account_id: 20, amount: 300 },
+    { responsible_name: 'João', part_id: 'p_pix', payment_method: 'pix', account_id: 10, amount: 0 },
+    { responsible_name: 'João', part_id: 'p_din', payment_method: 'dinheiro', account_id: 11, amount: 200 },
+    { responsible_name: 'João', part_id: 'p_cc', payment_method: 'credito', account_id: 20, amount: 200 },
+  ];
+  const txsA = buildCompositePurchaseFixture({
+    parentId: 9100,
+    description: 'Compra 3 Formas Parcelada',
+    netAmount: 1000,
+    purchaseDate: '2026-04-10',
+    categoryId: 2,
+    accounts,
+    responsibles: [
+      { name: 'Lara', amount: 600 },
+      { name: 'João', amount: 400 },
+    ],
+    parts: [
+      { part_id: 'p_pix', payment_method: 'pix', account_id: 10, amount: 200, installments: 1, status: 'pago' },
+      { part_id: 'p_din', payment_method: 'dinheiro', account_id: 11, amount: 300, installments: 1, status: 'pago' },
+      { part_id: 'p_cc', payment_method: 'credito', account_id: 20, amount: 500, installments: 2, status: 'pendente' },
+    ],
+    allocations: alloc3Methods,
+  });
+
+  // Parcelas 1/2 e 2/2 do Cartão Nubank devem ter Lara R$ 150 e João R$ 100 em cada parcela!
+  const cardParcelasA = txsA.filter((t) => t.account_id === 20);
+  assert.equal(cardParcelasA.length, 2);
+  cardParcelasA.forEach((p) => {
+    const splits = parseSplitsSafe(p.splits);
+    assert.equal(splits.find((s) => s.name === 'Lara')?.amount, 150);
+    assert.equal(splits.find((s) => s.name === 'João')?.amount, 100);
+  });
+
+  // Dashboard Abril: PIX (200) + Dinheiro (300) = 500 liquidado no caixa; Nubank ainda 0 em Abril
+  const dashAprA = computeFinancialDashboard({
+    transactions: txsA,
+    accounts,
+    categories,
+    month: 3,
+    year: 2026,
+  });
+  assert.equal(dashAprA.month_expense, 500);
+  assert.equal(dashAprA.accounts_summary.find((a) => a.id === 10)?.balance, 1800);
+  assert.equal(dashAprA.accounts_summary.find((a) => a.id === 11)?.balance, 0);
+  assert.equal(dashAprA.payment_method_summary.find((m) => m.method === 'pix')?.paid, 200);
+  assert.equal(dashAprA.payment_method_summary.find((m) => m.method === 'dinheiro')?.paid, 300);
+  const laraAprA = dashAprA.responsibility_details.find((r) => r.name === 'Lara')!;
+  assert.equal(laraAprA.by_payment_method?.['pix']?.total, 200);
+  assert.equal(laraAprA.by_payment_method?.['dinheiro']?.total, 100);
+  assert.equal(laraAprA.by_payment_method?.['credito']?.total, 300);
+
+  // B) 1 responsável (Lara R$ 1.000) usando 2 cartões (Nubank R$ 700 2x + Inter R$ 300 3x)
+  const autoAllocsSingleResp = distributeAllocationsMatrixCents(
+    [{ name: 'Lara', amount: 1000 }],
+    [
+      { part_id: 'c1', payment_method: 'credito', account_id: 20, amount: 700 },
+      { part_id: 'c2', payment_method: 'credito', account_id: 22, amount: 300 },
+    ]
+  );
+  assert.deepEqual(
+    autoAllocsSingleResp.map((a) => ({ part: a.part_id, amt: a.amount })),
+    [
+      { part: 'c1', amt: 700 },
+      { part: 'c2', amt: 300 },
+    ]
+  );
+
+  // C) 1 cartão usado por 3 responsáveis (auto-vínculo em 1 pagamento)
+  const singleCardVal = validatePurchaseDivisions({
+    netAmount: 900,
+    responsibles: [
+      { name: 'Lara', amount: 400, status: 'pendente' },
+      { name: 'Elaine', amount: 300, status: 'pendente' },
+      { name: 'João', amount: 200, status: 'pendente' },
+    ],
+    paymentParts: [
+      { part_id: 'part_1', payment_method: 'credito', account_id: 20, amount: 900, installments: 3, status: 'pendente' },
+    ],
+    requirePayments: true,
+    requireAllocations: true,
+  });
+  assert.equal(singleCardVal.valid, true);
+  assert.equal(singleCardVal.allocationsSum, 900);
+});
+
 

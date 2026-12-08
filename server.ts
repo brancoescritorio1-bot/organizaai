@@ -14,6 +14,7 @@ import {
   distributeInstallmentsCents,
   distributeSplitsCents,
   distributeByPercentagesCents,
+  distributeAllocationsMatrixCents,
   validatePurchaseDivisions,
   attachCompositeMetaToSplits,
   extractCompositePurchaseMeta,
@@ -670,7 +671,7 @@ app.get("/api/config", (req, res) => {
     // Ideally, we would use a migration tool or raw SQL execution if available.
     // Since we are limited, we will just check and return status.
     
-    const tables = ["financial_categories", "financial_accounts", "financial_transactions", "financial_responsibles", "financial_purchase_responsibles", "financial_purchase_payments", "clients", "client_sales", "client_installments", "chacara_users", "chacara_bills", "chacara_settings", "marketing_clients", "marketing_payments", "marketing_posts"];
+    const tables = ["financial_categories", "financial_accounts", "financial_transactions", "financial_responsibles", "financial_purchase_responsibles", "financial_purchase_payments", "financial_purchase_allocations", "clients", "client_sales", "client_installments", "chacara_users", "chacara_bills", "chacara_settings", "marketing_clients", "marketing_payments", "marketing_posts"];
     const status: Record<string, boolean> = {};
 
     for (const table of tables) {
@@ -746,7 +747,8 @@ app.get("/api/config", (req, res) => {
     userId: string,
     transactionId: number,
     responsibles: Array<{ name: string; amount: number; percentage?: number; allocation_mode?: string; status?: string }>,
-    paymentParts: Array<{ part_id: string; payment_method: string; account_id: number | null; amount: number; installments: number; status?: string; due_date?: string | null }>
+    paymentParts: Array<{ part_id: string; payment_method: string; account_id: number | null; amount: number; installments: number; status?: string; due_date?: string | null }>,
+    allocations: Array<{ responsible_name: string; part_id: string; payment_method?: string; account_id?: number | null; amount: number }> = []
   ) => {
     try {
       const delResp = await supabase
@@ -792,6 +794,28 @@ app.get("/api/config", (req, res) => {
       }
     } catch (err: any) {
       if (!isFinMissingTableError(err)) console.error("syncCompositeRelationalTables(payments):", err);
+    }
+
+    try {
+      const delAlloc = await supabase
+        .from("financial_purchase_allocations")
+        .delete()
+        .eq("user_id", userId)
+        .eq("transaction_id", transactionId);
+      if (!delAlloc.error && allocations.length > 0) {
+        const allocRows = allocations.map((a) => ({
+          user_id: userId,
+          transaction_id: transactionId,
+          responsible_name: String(a.responsible_name || '').trim(),
+          part_id: String(a.part_id || ''),
+          payment_method: String(a.payment_method || 'outro'),
+          account_id: a.account_id ?? null,
+          amount: round2(Number(a.amount || 0)),
+        }));
+        await supabase.from("financial_purchase_allocations").insert(allocRows);
+      }
+    } catch (err: any) {
+      if (!isFinMissingTableError(err)) console.error("syncCompositeRelationalTables(allocations):", err);
     }
   };
 
@@ -1096,6 +1120,7 @@ app.get("/api/config", (req, res) => {
         responsible_mode,
         payment_method,
         payment_parts,
+        allocations,
         is_transfer,
         transfer_account_id,
         transfer_group_id,
@@ -1149,12 +1174,30 @@ app.get("/api/config", (req, res) => {
           }))
         : [];
 
+      const hasExplicitAllocs = Array.isArray(allocations);
+      const normalizedAllocations = hasExplicitAllocs
+        ? (allocations as any[]).map((a) => {
+            const matchedPart = normalizedParts.find((p) => p.part_id === String(a.part_id || ''));
+            return {
+              responsible_name: String(a.responsible_name || '').trim(),
+              part_id: String(a.part_id || ''),
+              payment_method: String(a.payment_method || matchedPart?.payment_method || 'outro'),
+              account_id: a.account_id != null && a.account_id !== '' ? Number(a.account_id) : (matchedPart?.account_id ?? null),
+              amount: round2(Number(a.amount) || 0),
+            };
+          })
+        : cleanSplits.length > 0 && normalizedParts.length > 0
+        ? distributeAllocationsMatrixCents(cleanSplits, normalizedParts)
+        : [];
+
       if (cleanSplits.length > 0 || normalizedParts.length > 0) {
         const divCheck = validatePurchaseDivisions({
           netAmount: parsedNetAmount,
           responsibles: cleanSplits,
           paymentParts: normalizedParts,
+          allocations: cleanSplits.length > 0 && normalizedParts.length > 0 ? normalizedAllocations : undefined,
           requirePayments: normalizedParts.length > 0,
+          requireAllocations: cleanSplits.length > 0 && normalizedParts.length >= 2,
         });
         if (!divCheck.valid) {
           return res.status(400).json({ error: divCheck.error || "Divisão da compra inválida." });
@@ -1205,6 +1248,7 @@ app.get("/api/config", (req, res) => {
           discount_amount: parsedDiscount,
           responsible_mode: respMode,
           payment_parts: resolvedPartsMeta,
+          allocations: normalizedAllocations,
         });
 
         const parentRow: any = {
@@ -1247,6 +1291,19 @@ app.get("/api/config", (req, res) => {
           const childStatus: 'pago' | 'pendente' =
             partAcc?.type === 'credito' || partInstCount > 1 ? 'pendente' : part.status;
 
+          // Distribute this payment part's responsible allocations into each child installment's splits
+          const partAllocSplits = normalizedAllocations
+            .filter((a) => a.part_id === part.part_id && Number(a.amount || 0) > 0)
+            .map((a) => ({
+              name: a.responsible_name,
+              amount: round2(Number(a.amount || 0)),
+              status: childStatus,
+            }));
+          const distributedPartSplits =
+            partAllocSplits.length > 0
+              ? distributeSplitsCents(partAllocSplits, partInstCount, undefined, childStatus === 'pendente')
+              : Array.from({ length: partInstCount }, () => []);
+
           for (let instIdx = 0; instIdx < partInstCount; instIdx++) {
             let childDue = cleanDate;
             if (partCardDueOnPurchase) {
@@ -1278,7 +1335,7 @@ app.get("/api/config", (req, res) => {
               installment_number: instIdx + 1,
               total_installments: partInstCount,
               parent_transaction_id: createdParent.id,
-              splits: [],
+              splits: distributedPartSplits[instIdx] || [],
               responsavel_pagamento: `${COMPOSITE_PART_PREFIX}${part.part_id}`,
               is_composite_parent: false,
               payment_method: part.payment_method,
@@ -1303,7 +1360,8 @@ app.get("/api/config", (req, res) => {
           resolvedPartsMeta.map((p) => ({
             ...p,
             due_date: childrenInserted.find((c: any) => getCompositePartKey(c) === p.part_id)?.due_date || cleanDate,
-          }))
+          })),
+          normalizedAllocations
         );
 
         return res.json({ ...createdParent, children: childrenInserted });
@@ -1401,7 +1459,8 @@ app.get("/api/config", (req, res) => {
           user.id,
           firstInstallment.id,
           cleanSplits,
-          singlePart ? [{ ...singlePart, status: 'pendente', due_date: firstInstallment.due_date }] : []
+          singlePart ? [{ ...singlePart, status: 'pendente', due_date: firstInstallment.due_date }] : [],
+          normalizedAllocations
         );
 
         return res.json(firstInstallment);
@@ -1465,7 +1524,8 @@ app.get("/api/config", (req, res) => {
           user.id,
           data[0].id,
           cleanSplits,
-          singlePart ? [{ ...singlePart, status: singleStatus, due_date: calculatedDueDate }] : []
+          singlePart ? [{ ...singlePart, status: singleStatus, due_date: calculatedDueDate }] : [],
+          normalizedAllocations
         );
         res.json(data[0]);
       }
@@ -1815,11 +1875,29 @@ app.get("/api/config", (req, res) => {
           status: (p.status === 'pago' ? 'pago' : 'pendente') as 'pago' | 'pendente',
         }));
 
+        const hasExplicitAllocs = Array.isArray(req.body.allocations);
+        const nextAllocations = hasExplicitAllocs
+          ? (req.body.allocations as any[]).map((a) => {
+              const matchedPart = normalizedParts.find((p) => p.part_id === String(a.part_id || ''));
+              return {
+                responsible_name: String(a.responsible_name || '').trim(),
+                part_id: String(a.part_id || ''),
+                payment_method: String(a.payment_method || matchedPart?.payment_method || 'outro'),
+                account_id: a.account_id != null && a.account_id !== '' ? Number(a.account_id) : (matchedPart?.account_id ?? null),
+                amount: round2(Number(a.amount) || 0),
+              };
+            })
+          : nextSplits.length > 0 && normalizedParts.length > 0
+          ? distributeAllocationsMatrixCents(nextSplits, normalizedParts)
+          : [];
+
         const divCheck = validatePurchaseDivisions({
           netAmount: nextNetAmount,
           responsibles: nextSplits,
           paymentParts: normalizedParts,
+          allocations: nextSplits.length > 0 && normalizedParts.length > 0 ? nextAllocations : undefined,
           requirePayments: true,
+          requireAllocations: nextSplits.length > 0 && normalizedParts.length >= 2,
         });
         if (!divCheck.valid) {
           return res.status(400).json({ error: divCheck.error || "Divisão da compra inválida." });
@@ -1844,19 +1922,17 @@ app.get("/api/config", (req, res) => {
           }
         }
 
-        // Helper to match existing payment/installment status cleanly
-        const findPrevStatusForChild = (partId: string, accountId: number | null, instNum: number, fallbackStatus: 'pago' | 'pendente') => {
+        // Helper to match existing payment/installment row & status cleanly
+        const findPrevRowForChild = (partId: string, accountId: number | null, instNum: number) => {
           const prevPool = wasComposite ? existingChildren : allExistingRows;
-          const exactByPart = prevPool.find(
-            (r: any) => getCompositePartKey(r) === partId && Number(r.installment_number || 1) === instNum
+          return (
+            prevPool.find((r: any) => getCompositePartKey(r) === partId && Number(r.installment_number || 1) === instNum) ||
+            prevPool.find((r: any) => Number(r.account_id) === Number(accountId) && Number(r.installment_number || 1) === instNum)
           );
-          if (exactByPart) {
-            return exactByPart.status === 'pago' ? 'pago' : fallbackStatus;
-          }
-          const byAcc = prevPool.find(
-            (r: any) => Number(r.account_id) === Number(accountId) && Number(r.installment_number || 1) === instNum
-          );
-          if (byAcc && byAcc.status === 'pago') return 'pago';
+        };
+        const findPrevStatusForChild = (partId: string, accountId: number | null, instNum: number, fallbackStatus: 'pago' | 'pendente') => {
+          const prevRow = findPrevRowForChild(partId, accountId, instNum);
+          if (prevRow && prevRow.status === 'pago') return 'pago';
           return fallbackStatus;
         };
 
@@ -1873,6 +1949,22 @@ app.get("/api/config", (req, res) => {
             const partCardDueOnPurchase = isCardDueOnPurchaseDate(partAcc);
             const partIsCard =
               partAcc?.type === 'credito' && !partCardDueOnPurchase && partAcc?.closing_day && partAcc?.due_day;
+
+            const partAllocBaseSplits = nextAllocations
+              .filter((a) => a.part_id === part.part_id && Number(a.amount || 0) > 0)
+              .map((a) => ({
+                name: a.responsible_name,
+                amount: round2(Number(a.amount || 0)),
+                status: 'pendente' as const,
+              }));
+            const existingPerInstForPart = Array.from({ length: partInstCount }, (_, instIdx) => {
+              const prevRow = findPrevRowForChild(part.part_id, part.account_id, instIdx + 1);
+              return parseSplitsSafe(prevRow?.splits);
+            });
+            const distributedPartSplits =
+              partAllocBaseSplits.length > 0
+                ? distributeSplitsCents(partAllocBaseSplits, partInstCount, existingPerInstForPart, false)
+                : Array.from({ length: partInstCount }, () => []);
 
             let partPaidCount = 0;
             for (let instIdx = 0; instIdx < partInstCount; instIdx++) {
@@ -1891,13 +1983,16 @@ app.get("/api/config", (req, res) => {
                 childDue = addMonthsPreservingDay(nextDate, instIdx);
               }
 
-              const defaultChildStatus: 'pago' | 'pendente' =
-                partAcc?.type === 'credito' || partInstCount > 1 ? 'pendente' : part.status;
               const preservedStatus: 'pago' | 'pendente' =
                 partAcc?.type === 'credito' || partInstCount > 1
                   ? findPrevStatusForChild(part.part_id, part.account_id, instNum, 'pendente')
                   : part.status;
               if (preservedStatus === 'pago') partPaidCount++;
+
+              const childSplits = (distributedPartSplits[instIdx] || []).map((sp) => ({
+                ...sp,
+                status: preservedStatus === 'pago' ? ('pago' as const) : sp.status,
+              }));
 
               newChildRows.push({
                 user_id: user.id,
@@ -1915,7 +2010,7 @@ app.get("/api/config", (req, res) => {
                 installment_number: instNum,
                 total_installments: partInstCount,
                 parent_transaction_id: rootId,
-                splits: [],
+                splits: childSplits,
                 responsavel_pagamento: `${COMPOSITE_PART_PREFIX}${part.part_id}`,
                 is_composite_parent: false,
                 payment_method: part.payment_method,
@@ -1951,6 +2046,7 @@ app.get("/api/config", (req, res) => {
               discount_amount: nextDiscount,
               responsible_mode: nextRespMode,
               payment_parts: resolvedMetaParts,
+              allocations: nextAllocations,
             }),
             responsavel_pagamento: COMPOSITE_PARENT_MARKER,
             is_composite_parent: true,
@@ -2023,7 +2119,8 @@ app.get("/api/config", (req, res) => {
             resolvedMetaParts.map((p) => ({
               ...p,
               due_date: insertedChildren.find((c: any) => getCompositePartKey(c) === p.part_id)?.due_date || nextDate,
-            }))
+            })),
+            nextAllocations
           );
 
           return res.json({ success: true, updated_count: insertedChildren.length + 1 });
@@ -2148,9 +2245,13 @@ app.get("/api/config", (req, res) => {
             .in("id", existingChildren.map((c: any) => c.id));
         }
 
-        await syncCompositeRelationalTables(user.id, rootId, nextSplits, [
-          { ...onlyPart, status: firstStatus, due_date: rootUpdate.due_date },
-        ]);
+        await syncCompositeRelationalTables(
+          user.id,
+          rootId,
+          nextSplits,
+          [{ ...onlyPart, status: firstStatus, due_date: rootUpdate.due_date }],
+          nextAllocations
+        );
 
         return res.json({ success: true, updated_count: 1 + insertedExtras.length });
       }
@@ -2658,6 +2759,7 @@ app.get("/api/config", (req, res) => {
     }
 
     try {
+      await supabase.from("financial_purchase_allocations").delete().eq("user_id", userId);
       await supabase.from("financial_purchase_responsibles").delete().eq("user_id", userId);
       await supabase.from("financial_purchase_payments").delete().eq("user_id", userId);
     } catch {

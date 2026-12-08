@@ -60,7 +60,7 @@ import {
 import { motion, AnimatePresence } from 'motion/react';
 import { cn } from './lib/utils';
 import { Session, SupabaseClient } from '@supabase/supabase-js';
-import { Subject, Attendance, Activities, WebContent, DashboardData, Period, FinancialCategory, FinancialAccount, FinancialTransaction, FinancialTransactionSplit, PaymentMethodType, Client, ClientSale, ClientInstallment, PersonalTask, PersonalHabit, PersonalHabitLog, PersonalDailyCheckin, DailyMood } from './types';
+import { Subject, Attendance, Activities, WebContent, DashboardData, Period, FinancialCategory, FinancialAccount, FinancialTransaction, FinancialTransactionSplit, FinancialPurchaseAllocation, PaymentMethodType, Client, ClientSale, ClientInstallment, PersonalTask, PersonalHabit, PersonalHabitLog, PersonalDailyCheckin, DailyMood } from './types';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { toPng } from 'html-to-image';
@@ -84,6 +84,7 @@ import {
   doesTransactionBelongToCompetence,
   distributeInstallmentsCents,
   distributeByPercentagesCents,
+  distributeAllocationsMatrixCents,
   validatePurchaseDivisions,
   isCompositeParentTransaction,
   isCompositeChildTransaction,
@@ -449,6 +450,8 @@ export default function MainApp({ onLogout, session, supabaseClient }: { onLogou
     responsibleMode: 'value' as 'value' | 'percent',
     splits: [] as FinancialTransactionSplit[],
     payment_parts: [createDefaultPaymentPart(1)] as FormPaymentPart[],
+    allocations: [] as FinancialPurchaseAllocation[],
+    allocationsTouched: false,
   });
   const [finTransactionForm, setFinTransactionForm] = useState(createEmptyFinTxForm);
   const [inlineNewRespPrompt, setInlineNewRespPrompt] = useState<{ index: number; name: string } | null>(null);
@@ -639,6 +642,85 @@ export default function MainApp({ onLogout, session, supabaseClient }: { onLogou
             </div>
           </div>
         )}
+
+        {/* Matriz Cruzada Responsável x Forma de Pagamento */}
+        {groupSummary.allocations &&
+          groupSummary.allocations.length > 0 &&
+          groupSummary.splits.length > 0 &&
+          groupSummary.paymentParts.length > 1 && (
+            <div className="space-y-1.5">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-gray-500 dark:text-zinc-400">
+                Distribuição por Responsável × Forma de Pagamento
+              </p>
+              <div className="overflow-x-auto rounded-xl border border-gray-200/80 dark:border-white/[0.07] bg-white dark:bg-zinc-900/80">
+                <table className="w-full text-left border-collapse text-[11px] tabular-nums">
+                  <thead>
+                    <tr className="border-b border-gray-100 dark:border-white/[0.06] bg-gray-50/70 dark:bg-white/[0.02]">
+                      <th className="py-2 px-3 font-bold text-gray-600 dark:text-zinc-300">Responsável</th>
+                      {groupSummary.paymentParts.map((part, pIdx) => {
+                        const pAcc = finAccounts.find((a) => a.id === Number(part.account_id));
+                        return (
+                          <th key={part.part_id || pIdx} className="py-2 px-3 text-right font-bold text-gray-600 dark:text-zinc-300 whitespace-nowrap">
+                            {pAcc?.name || getPaymentMethodLabel(part.payment_method)}
+                            {part.installments > 1 ? ` (${part.installments}x)` : ''}
+                          </th>
+                        );
+                      })}
+                      <th className="py-2 px-3 text-right font-bold text-gray-800 dark:text-zinc-100">Total</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {groupSummary.splits.map((sp, rIdx) => {
+                      const rowTotal = round2(
+                        groupSummary.paymentParts.reduce((s, part) => {
+                          const cell = groupSummary.allocations.find(
+                            (a) =>
+                              a.responsible_name.toLowerCase() === sp.name.toLowerCase() &&
+                              a.part_id === part.part_id
+                          );
+                          return s + Number(cell?.amount || 0);
+                        }, 0)
+                      );
+                      return (
+                        <tr key={rIdx} className="border-b border-gray-100/70 dark:border-white/[0.04]">
+                          <td className="py-1.5 px-3 font-semibold text-gray-800 dark:text-zinc-200">{sp.name}</td>
+                          {groupSummary.paymentParts.map((part, pIdx) => {
+                            const cell = groupSummary.allocations.find(
+                              (a) =>
+                                a.responsible_name.toLowerCase() === sp.name.toLowerCase() &&
+                                a.part_id === part.part_id
+                            );
+                            const cellAmt = Number(cell?.amount || 0);
+                            return (
+                              <td key={part.part_id || pIdx} className="py-1.5 px-3 text-right text-gray-600 dark:text-zinc-300">
+                                R$ {cellAmt.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                              </td>
+                            );
+                          })}
+                          <td className="py-1.5 px-3 text-right font-bold text-gray-900 dark:text-zinc-100">
+                            R$ {rowTotal.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                  <tfoot>
+                    <tr className="bg-gray-50/70 dark:bg-white/[0.02] font-bold">
+                      <td className="py-1.5 px-3 text-gray-700 dark:text-zinc-200">Total</td>
+                      {groupSummary.paymentParts.map((part, pIdx) => (
+                        <td key={part.part_id || pIdx} className="py-1.5 px-3 text-right text-gray-800 dark:text-zinc-100">
+                          R$ {Number(part.amount).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                        </td>
+                      ))}
+                      <td className="py-1.5 px-3 text-right text-indigo-600 dark:text-indigo-400">
+                        R$ {Number(groupSummary.totalAmount).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                      </td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            </div>
+          )}
       </div>
     );
   };
@@ -1391,6 +1473,8 @@ Escalas GMNL ${year}`;
       responsibleMode: respMode,
       splits: hydratedSplits,
       payment_parts: hydratedParts,
+      allocations: (group.allocations || []).map((a) => ({ ...a })),
+      allocationsTouched: (group.allocations || []).length > 0,
     });
     setActiveTab('fin_transactions');
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -1540,11 +1624,47 @@ Escalas GMNL ${year}`;
           };
         });
 
+        let normalizedAllocations: FinancialPurchaseAllocation[] = [];
+        if (cleanSplits.length > 0) {
+          if (normalizedParts.length === 1) {
+            const onlyP = normalizedParts[0];
+            normalizedAllocations = cleanSplits.map((r) => ({
+              responsible_name: r.name,
+              part_id: onlyP.part_id,
+              payment_method: onlyP.payment_method,
+              account_id: onlyP.account_id,
+              amount: round2(Number(r.amount || 0)),
+            }));
+          } else if (finTransactionForm.allocationsTouched && finTransactionForm.allocations.length > 0) {
+            normalizedAllocations = [];
+            for (const r of cleanSplits) {
+              for (const p of normalizedParts) {
+                const existingCell = finTransactionForm.allocations.find(
+                  (a) =>
+                    a.responsible_name.trim().toLowerCase() === r.name.trim().toLowerCase() &&
+                    a.part_id === p.part_id
+                );
+                normalizedAllocations.push({
+                  responsible_name: r.name,
+                  part_id: p.part_id,
+                  payment_method: p.payment_method,
+                  account_id: p.account_id,
+                  amount: round2(Number(existingCell?.amount || 0)),
+                });
+              }
+            }
+          } else {
+            normalizedAllocations = distributeAllocationsMatrixCents(cleanSplits, normalizedParts);
+          }
+        }
+
         const validation = validatePurchaseDivisions({
           netAmount,
           responsibles: cleanSplits,
           paymentParts: normalizedParts,
+          allocations: cleanSplits.length > 0 ? normalizedAllocations : undefined,
           requirePayments: true,
+          requireAllocations: cleanSplits.length > 0,
         });
 
         if (!validation.valid) {
@@ -1587,6 +1707,7 @@ Escalas GMNL ${year}`;
           responsible_mode: finTransactionForm.responsibleMode,
           splits: cleanSplits,
           payment_parts: normalizedParts,
+          allocations: normalizedAllocations,
         };
 
         let res: Response;
@@ -2268,23 +2389,95 @@ Escalas GMNL ${year}`;
       `;
     }
 
-    if (dashData.responsibility_summary && Object.keys(dashData.responsibility_summary).length > 0) {
+    if (dashData.responsibility_details && dashData.responsibility_details.length > 0) {
       html += `
-        <h2 style="font-size: 18px; font-weight: 700; margin-bottom: 16px;">Responsabilidade (Em Aberto no Mês)</h2>
+        <h2 style="font-size: 18px; font-weight: 700; margin-bottom: 16px;">Responsabilidade no Mês (Total e por Forma / Cartão)</h2>
         <table style="width: 100%; border-collapse: collapse; margin-bottom: 32px; font-size: 12px;">
           <thead>
             <tr style="background-color: #4f46e5; color: white;">
               <th style="padding: 10px; text-align: left;">Responsável</th>
-              <th style="padding: 10px; text-align: right;">Valor</th>
+              <th style="padding: 10px; text-align: left;">Por Conta / Cartão</th>
+              <th style="padding: 10px; text-align: right;">Pago</th>
+              <th style="padding: 10px; text-align: right;">Pendente</th>
+              <th style="padding: 10px; text-align: right;">Total</th>
             </tr>
           </thead>
           <tbody>
-            ${Object.entries(dashData.responsibility_summary).map(([name, amount]: [string, any], i: number) => `
+            ${dashData.responsibility_details.map((item: any, i: number) => {
+              const accBreakdown = item.by_account
+                ? Object.values(item.by_account)
+                    .map((ba: any) => `${ba.account_name}: R$ ${Number(ba.total).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`)
+                    .join(' • ')
+                : '-';
+              return `
+                <tr style="background-color: ${i % 2 === 0 ? '#f9fafb' : '#ffffff'};">
+                  <td style="padding: 10px; border-bottom: 1px solid #e5e7eb; font-weight: 600;">${item.name}</td>
+                  <td style="padding: 10px; border-bottom: 1px solid #e5e7eb;">${accBreakdown || '-'}</td>
+                  <td style="padding: 10px; text-align: right; border-bottom: 1px solid #e5e7eb;">R$ ${Number(item.paid || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</td>
+                  <td style="padding: 10px; text-align: right; border-bottom: 1px solid #e5e7eb;">R$ ${Number(item.pending || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</td>
+                  <td style="padding: 10px; text-align: right; border-bottom: 1px solid #e5e7eb; font-weight: 700;">R$ ${Number(item.total || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</td>
+                </tr>
+              `;
+            }).join('')}
+          </tbody>
+        </table>
+      `;
+    }
+
+    if (dashData.payment_method_summary && dashData.payment_method_summary.length > 0) {
+      html += `
+        <h2 style="font-size: 18px; font-weight: 700; margin-bottom: 16px;">Despesas por Forma de Pagamento</h2>
+        <table style="width: 100%; border-collapse: collapse; margin-bottom: 32px; font-size: 12px;">
+          <thead>
+            <tr style="background-color: #0071e3; color: white;">
+              <th style="padding: 10px; text-align: left;">Forma de Pagamento</th>
+              <th style="padding: 10px; text-align: right;">Pago</th>
+              <th style="padding: 10px; text-align: right;">Pendente</th>
+              <th style="padding: 10px; text-align: right;">Total</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${dashData.payment_method_summary.map((pm: any, i: number) => `
               <tr style="background-color: ${i % 2 === 0 ? '#f9fafb' : '#ffffff'};">
-                <td style="padding: 10px; border-bottom: 1px solid #e5e7eb;">${name}</td>
-                <td style="padding: 10px; text-align: right; border-bottom: 1px solid #e5e7eb;">R$ ${Number(amount).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</td>
+                <td style="padding: 10px; border-bottom: 1px solid #e5e7eb; font-weight: 600;">${pm.label}</td>
+                <td style="padding: 10px; text-align: right; border-bottom: 1px solid #e5e7eb;">R$ ${Number(pm.paid || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</td>
+                <td style="padding: 10px; text-align: right; border-bottom: 1px solid #e5e7eb;">R$ ${Number(pm.pending || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</td>
+                <td style="padding: 10px; text-align: right; border-bottom: 1px solid #e5e7eb; font-weight: 700;">R$ ${Number(pm.total || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</td>
               </tr>
             `).join('')}
+          </tbody>
+        </table>
+      `;
+    }
+
+    if (dashData.card_responsibility_matrix && dashData.card_responsibility_matrix.length > 0) {
+      html += `
+        <h2 style="font-size: 18px; font-weight: 700; margin-bottom: 16px;">Faturas de Cartão por Responsável</h2>
+        <table style="width: 100%; border-collapse: collapse; margin-bottom: 32px; font-size: 12px;">
+          <thead>
+            <tr style="background-color: #4f46e5; color: white;">
+              <th style="padding: 10px; text-align: left;">Cartão</th>
+              <th style="padding: 10px; text-align: left;">Responsáveis na Fatura</th>
+              <th style="padding: 10px; text-align: right;">Pendente</th>
+              <th style="padding: 10px; text-align: right;">Total</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${dashData.card_responsibility_matrix.map((cm: any, i: number) => {
+              const respText = cm.by_responsible && Object.keys(cm.by_responsible).length > 0
+                ? Object.entries(cm.by_responsible)
+                    .map(([n, val]: [string, any]) => `${n}: R$ ${Number(val.total).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`)
+                    .join(' • ')
+                : 'Sem divisão';
+              return `
+                <tr style="background-color: ${i % 2 === 0 ? '#f9fafb' : '#ffffff'};">
+                  <td style="padding: 10px; border-bottom: 1px solid #e5e7eb; font-weight: 600;">${cm.account_name}</td>
+                  <td style="padding: 10px; border-bottom: 1px solid #e5e7eb;">${respText}</td>
+                  <td style="padding: 10px; text-align: right; border-bottom: 1px solid #e5e7eb;">R$ ${Number(cm.pending || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</td>
+                  <td style="padding: 10px; text-align: right; border-bottom: 1px solid #e5e7eb; font-weight: 700;">R$ ${Number(cm.total || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</td>
+                </tr>
+              `;
+            }).join('')}
           </tbody>
         </table>
       `;
@@ -4163,26 +4356,43 @@ Escalas GMNL ${year}`;
                 <Card title="Responsabilidade (Mês)" icon={Users}>
                   <div className="space-y-3">
                     {activeFinDashboard.responsibility_details && activeFinDashboard.responsibility_details.length > 0 ? (
-                      activeFinDashboard.responsibility_details.map((item: any) => (
-                        <div key={item.name} className="flex justify-between items-center p-3.5 bg-indigo-50/30 dark:bg-indigo-500/10 rounded-xl border border-indigo-100/50 dark:border-indigo-500/20">
-                          <div className="flex items-center gap-3 min-w-0">
-                            <div className="w-8 h-8 rounded-xl bg-indigo-100 dark:bg-indigo-500/20 border border-indigo-200 dark:border-indigo-500/30 flex items-center justify-center text-indigo-700 dark:text-indigo-300 font-bold text-xs shrink-0">
-                              {item.name.charAt(0).toUpperCase()}
-                            </div>
-                            <div className="min-w-0">
-                              <span className="font-bold text-gray-800 dark:text-zinc-100 text-sm truncate block">{item.name}</span>
-                              <span className="text-[10px] text-gray-500 dark:text-zinc-400 font-medium tabular-nums">
-                                Total: R$ {Number(item.total).toLocaleString('pt-BR', { minimumFractionDigits: 2 })} • Pago: R$ {Number(item.paid).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                      activeFinDashboard.responsibility_details.map((item: any) => {
+                        const accountBreakdown = item.by_account ? Object.values(item.by_account) as any[] : [];
+                        return (
+                          <div key={item.name} className="p-3.5 bg-indigo-50/30 dark:bg-indigo-500/10 rounded-xl border border-indigo-100/50 dark:border-indigo-500/20 space-y-2">
+                            <div className="flex justify-between items-center">
+                              <div className="flex items-center gap-3 min-w-0">
+                                <div className="w-8 h-8 rounded-xl bg-indigo-100 dark:bg-indigo-500/20 border border-indigo-200 dark:border-indigo-500/30 flex items-center justify-center text-indigo-700 dark:text-indigo-300 font-bold text-xs shrink-0">
+                                  {item.name.charAt(0).toUpperCase()}
+                                </div>
+                                <div className="min-w-0">
+                                  <span className="font-bold text-gray-800 dark:text-zinc-100 text-sm truncate block">{item.name}</span>
+                                  <span className="text-[10px] text-gray-500 dark:text-zinc-400 font-medium tabular-nums">
+                                    Total: R$ {Number(item.total).toLocaleString('pt-BR', { minimumFractionDigits: 2 })} • Pago: R$ {Number(item.paid).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                  </span>
+                                </div>
+                              </div>
+                              <span className={cn("font-bold text-sm shrink-0 ml-2 tabular-nums", item.pending > 0 ? "text-indigo-600 dark:text-indigo-400" : "text-emerald-600 dark:text-emerald-400")}>
+                                {item.pending > 0
+                                  ? `Pend: R$ ${Number(item.pending).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`
+                                  : 'Quitado'}
                               </span>
                             </div>
+                            {accountBreakdown.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5 pl-11">
+                                {accountBreakdown.map((ba: any, bIdx: number) => (
+                                  <span
+                                    key={bIdx}
+                                    className="px-2 py-0.5 rounded-lg bg-white/80 dark:bg-zinc-900/70 border border-indigo-100/80 dark:border-white/[0.08] text-[10px] font-semibold text-gray-600 dark:text-zinc-300 tabular-nums"
+                                  >
+                                    {ba.account_name}: R$ {Number(ba.total).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
                           </div>
-                          <span className={cn("font-bold text-sm shrink-0 ml-2 tabular-nums", item.pending > 0 ? "text-indigo-600 dark:text-indigo-400" : "text-emerald-600 dark:text-emerald-400")}>
-                            {item.pending > 0
-                              ? `Pend: R$ ${Number(item.pending).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`
-                              : 'Quitado'}
-                          </span>
-                        </div>
-                      ))
+                        );
+                      })
                     ) : (
                       <div className="text-center py-8 text-gray-400 dark:text-zinc-500">
                         <Users size={32} className="mx-auto mb-2 opacity-20" />
@@ -4192,6 +4402,70 @@ Escalas GMNL ${year}`;
                   </div>
                 </Card>
               </div>
+
+              {((activeFinDashboard.payment_method_summary && activeFinDashboard.payment_method_summary.length > 0) ||
+                (activeFinDashboard.card_responsibility_matrix && activeFinDashboard.card_responsibility_matrix.length > 0)) && (
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 mt-6">
+                  <Card title="Por Forma de Pagamento (Mês)" icon={Wallet}>
+                    <div className="space-y-2.5">
+                      {activeFinDashboard.payment_method_summary && activeFinDashboard.payment_method_summary.length > 0 ? (
+                        activeFinDashboard.payment_method_summary.map((pm: any) => (
+                          <div key={pm.method} className="flex items-center justify-between p-3 bg-gray-50/70 dark:bg-white/[0.04] rounded-xl border border-gray-100 dark:border-white/[0.06] tabular-nums">
+                            <div>
+                              <span className="font-bold text-xs text-gray-800 dark:text-zinc-100 block">{pm.label}</span>
+                              <span className="text-[10px] text-gray-500 dark:text-zinc-400">
+                                Pago: R$ {Number(pm.paid).toLocaleString('pt-BR', { minimumFractionDigits: 2 })} • Pend: R$ {Number(pm.pending).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                              </span>
+                            </div>
+                            <span className="font-bold text-sm text-gray-900 dark:text-zinc-100">
+                              R$ {Number(pm.total).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                            </span>
+                          </div>
+                        ))
+                      ) : (
+                        <p className="text-xs text-gray-400 dark:text-zinc-500 text-center py-4">Sem movimentações no mês.</p>
+                      )}
+                    </div>
+                  </Card>
+
+                  <Card title="Cartões × Responsáveis (Mês)" icon={CreditCard}>
+                    <div className="space-y-3">
+                      {activeFinDashboard.card_responsibility_matrix && activeFinDashboard.card_responsibility_matrix.length > 0 ? (
+                        activeFinDashboard.card_responsibility_matrix.map((cm: any) => {
+                          const entries = Object.entries(cm.by_responsible || {}) as Array<[string, any]>;
+                          return (
+                            <div key={cm.account_id} className="p-3.5 bg-gray-50/70 dark:bg-white/[0.04] rounded-xl border border-gray-100 dark:border-white/[0.06] space-y-2 tabular-nums">
+                              <div className="flex items-center justify-between">
+                                <span className="font-bold text-xs text-gray-800 dark:text-zinc-100">{cm.account_name}</span>
+                                <span className="text-xs font-bold text-indigo-600 dark:text-indigo-400">
+                                  Fatura: R$ {Number(cm.total).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                </span>
+                              </div>
+                              {entries.length > 0 ? (
+                                <div className="flex flex-wrap gap-1.5">
+                                  {entries.map(([person, pData]) => (
+                                    <span
+                                      key={person}
+                                      className="px-2 py-0.5 rounded-lg bg-white dark:bg-zinc-900 border border-gray-200/80 dark:border-white/[0.08] text-[10px] font-semibold text-gray-700 dark:text-zinc-200"
+                                    >
+                                      {person}: R$ {Number(pData.total).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                      {pData.pending > 0 ? ` (Pend R$ ${Number(pData.pending).toLocaleString('pt-BR', { minimumFractionDigits: 2 })})` : ' ✓'}
+                                    </span>
+                                  ))}
+                                </div>
+                              ) : (
+                                <p className="text-[10px] text-gray-400 dark:text-zinc-500">Sem divisão por responsável neste cartão.</p>
+                              )}
+                            </div>
+                          );
+                        })
+                      ) : (
+                        <p className="text-xs text-gray-400 dark:text-zinc-500 text-center py-4">Nenhuma fatura de cartão neste mês.</p>
+                      )}
+                    </div>
+                  </Card>
+                </div>
+              )}
 
               {/* Modal for Account Details */}
               {selectedAccountForDetails && (
@@ -4442,12 +4716,29 @@ Escalas GMNL ${year}`;
                 });
 
                 const getEffectiveExtractAmount = (t: FinancialTransaction) => {
+                  const isComp = isCompositeParentTransaction(t);
+                  const group = isComp ? purchaseGroupSummaryMap.get(Number(t.id)) : undefined;
+                  if (respFilter && isComp && group && finExtractFilter.account_id !== 'all') {
+                    const matchingSibs = group.siblings.filter((sib) => {
+                      if (sib.account_id?.toString() !== finExtractFilter.account_id) return false;
+                      if (!finExtractFilter.showAllMonths) {
+                        const sibAcc = finAccounts.find((a) => a.id === sib.account_id);
+                        return doesTransactionBelongToCompetence(sib, sibAcc, finFilter.year, finFilter.month);
+                      }
+                      return true;
+                    });
+                    return round2(
+                      matchingSibs.reduce((s, sib) => {
+                        const sibSp = parseSplitsSafe(sib.splits).find((sp) => sp.name.toLowerCase() === respFilter);
+                        return s + Number(sibSp?.amount || 0);
+                      }, 0)
+                    );
+                  }
                   if (respFilter) {
                     const sp = parseSplitsSafe(t.splits).find(s => s.name.toLowerCase() === respFilter);
                     return Number(sp?.amount || 0);
                   }
-                  if (isCompositeParentTransaction(t) && finExtractFilter.account_id !== 'all') {
-                    const group = purchaseGroupSummaryMap.get(Number(t.id));
+                  if (isComp && finExtractFilter.account_id !== 'all') {
                     if (group) {
                       const matchingSibs = group.siblings.filter((sib) => {
                         if (sib.account_id?.toString() !== finExtractFilter.account_id) return false;
@@ -4480,27 +4771,43 @@ Escalas GMNL ${year}`;
                 const totalIncome = round2(nonNeutralTxs.filter(t => t.type === 'receita').reduce((sum, t) => sum + getEffectiveExtractAmount(t), 0));
                 const totalExpense = round2(nonNeutralTxs.filter(t => t.type === 'despesa').reduce((sum, t) => sum + getEffectiveExtractAmount(t), 0));
                 const totalExpensePaid = round2(nonNeutralTxs.filter(t => t.type === 'despesa').reduce((sum, t) => {
+                  const isComp = isCompositeParentTransaction(t);
+                  const group = isComp ? purchaseGroupSummaryMap.get(Number(t.id)) : undefined;
+                  if (respFilter && isComp && group && finExtractFilter.account_id !== 'all') {
+                    const matchingSibs = group.siblings.filter((sib) => {
+                      if (sib.account_id?.toString() !== finExtractFilter.account_id) return false;
+                      if (!finExtractFilter.showAllMonths) {
+                        const sibAcc = finAccounts.find((a) => a.id === sib.account_id);
+                        return doesTransactionBelongToCompetence(sib, sibAcc, finFilter.year, finFilter.month);
+                      }
+                      return true;
+                    });
+                    return sum + round2(
+                      matchingSibs.reduce((s, sib) => {
+                        const sibSp = parseSplitsSafe(sib.splits).find((sp) => sp.name.toLowerCase() === respFilter);
+                        const isPaid = sib.status === 'pago' || sibSp?.status === 'pago';
+                        return s + (isPaid ? Number(sibSp?.amount || 0) : 0);
+                      }, 0)
+                    );
+                  }
                   if (respFilter) {
                     const sp = parseSplitsSafe(t.splits).find(s => s.name.toLowerCase() === respFilter);
                     const isSpPaid = t.status === 'pago' || sp?.status === 'pago';
                     return sum + (isSpPaid ? Number(sp?.amount || 0) : 0);
                   }
-                  if (isCompositeParentTransaction(t)) {
-                    const group = purchaseGroupSummaryMap.get(Number(t.id));
-                    if (group) {
-                      if (finExtractFilter.account_id !== 'all') {
-                        const matchingSibs = group.siblings.filter((sib) => {
-                          if (sib.account_id?.toString() !== finExtractFilter.account_id) return false;
-                          if (!finExtractFilter.showAllMonths) {
-                            const sibAcc = finAccounts.find((a) => a.id === sib.account_id);
-                            return doesTransactionBelongToCompetence(sib, sibAcc, finFilter.year, finFilter.month);
-                          }
-                          return true;
-                        });
-                        return sum + round2(matchingSibs.reduce((s, c) => s + (c.status === 'pago' ? Number(c.amount || 0) : 0), 0));
-                      }
-                      return sum + group.paidAmount;
+                  if (isComp && group) {
+                    if (finExtractFilter.account_id !== 'all') {
+                      const matchingSibs = group.siblings.filter((sib) => {
+                        if (sib.account_id?.toString() !== finExtractFilter.account_id) return false;
+                        if (!finExtractFilter.showAllMonths) {
+                          const sibAcc = finAccounts.find((a) => a.id === sib.account_id);
+                          return doesTransactionBelongToCompetence(sib, sibAcc, finFilter.year, finFilter.month);
+                        }
+                        return true;
+                      });
+                      return sum + round2(matchingSibs.reduce((s, c) => s + (c.status === 'pago' ? Number(c.amount || 0) : 0), 0));
                     }
+                    return sum + group.paidAmount;
                   }
                   return sum + getTransactionPaidAndPending(t).paid;
                 }, 0));
@@ -4880,30 +5187,48 @@ Escalas GMNL ${year}`;
                       // Extract unique people from transactions for the filter
                       const peopleMap = new Map<string, string>();
                       finTransactions.forEach(t => {
-                        if (Array.isArray(t.splits)) {
-                          t.splits.forEach((s: any) => {
-                            if (s.name && s.name.trim()) {
-                              const trimmedName = s.name.trim();
-                              if (!peopleMap.has(trimmedName.toLowerCase())) {
-                                peopleMap.set(trimmedName.toLowerCase(), trimmedName);
-                              }
+                        parseSplitsSafe(t.splits).forEach((s) => {
+                          if (s.name && s.name.trim()) {
+                            const trimmedName = s.name.trim();
+                            if (!peopleMap.has(trimmedName.toLowerCase())) {
+                              peopleMap.set(trimmedName.toLowerCase(), trimmedName);
                             }
-                          });
-                        }
+                          }
+                        });
                       });
                       const availablePeople = Array.from(peopleMap.values()).sort();
+
+                      // Per-person breakdown on this card invoice (before filtering by selectedPersonFilter)
+                      const invoicePersonTotals = new Map<string, { name: string; total: number; paid: number; pending: number }>();
+                      invoiceItems.forEach((t) => {
+                        const sign = t.type === 'receita' ? -1 : 1;
+                        const parsed = parseSplitsSafe(t.splits);
+                        parsed.forEach((sp) => {
+                          const pName = sp.name.trim();
+                          if (!pName) return;
+                          const key = pName.toLowerCase();
+                          const amt = round2(sign * Number(sp.amount || 0));
+                          const isSpPaid = t.status === 'pago' || sp.status === 'pago';
+                          const cur = invoicePersonTotals.get(key) || { name: pName, total: 0, paid: 0, pending: 0 };
+                          cur.total = round2(cur.total + amt);
+                          if (isSpPaid) cur.paid = round2(cur.paid + amt);
+                          else cur.pending = round2(cur.pending + amt);
+                          invoicePersonTotals.set(key, cur);
+                        });
+                      });
+                      const invoicePeopleList = Array.from(invoicePersonTotals.values()).sort((a, b) => b.total - a.total);
 
                       // Apply person filter to invoiceItems
                       if (selectedPersonFilter !== 'all') {
                         invoiceItems = invoiceItems.filter(t => {
-                          return t.splits?.some((s: any) => s.name.toLowerCase() === selectedPersonFilter.toLowerCase());
+                          return parseSplitsSafe(t.splits).some((s) => s.name.toLowerCase() === selectedPersonFilter.toLowerCase());
                         });
                       }
 
                       const totalInvoice = round2(invoiceItems.reduce((sum, t) => {
                         const sign = t.type === 'receita' ? -1 : 1;
                         if (selectedPersonFilter !== 'all') {
-                          const personSplit = t.splits?.find((s: any) => s.name.toLowerCase() === selectedPersonFilter.toLowerCase());
+                          const personSplit = parseSplitsSafe(t.splits).find((s) => s.name.toLowerCase() === selectedPersonFilter.toLowerCase());
                           return sum + sign * Number(personSplit?.amount || 0);
                         }
                         return sum + sign * Number(t.amount || 0);
@@ -4912,14 +5237,16 @@ Escalas GMNL ${year}`;
                       const totalPaid = round2(invoiceItems.reduce((sum, t) => {
                         const sign = t.type === 'receita' ? -1 : 1;
                         if (selectedPersonFilter !== 'all') {
-                          const personSplit = t.splits?.find((s: any) => s.name.toLowerCase() === selectedPersonFilter.toLowerCase());
-                          return sum + (personSplit?.status === 'pago' ? sign * Number(personSplit.amount || 0) : 0);
+                          const personSplit = parseSplitsSafe(t.splits).find((s) => s.name.toLowerCase() === selectedPersonFilter.toLowerCase());
+                          const isSpPaid = t.status === 'pago' || personSplit?.status === 'pago';
+                          return sum + (isSpPaid ? sign * Number(personSplit?.amount || 0) : 0);
                         }
                         if (t.status === 'pago') {
                           return sum + sign * Number(t.amount || 0);
                         }
-                        if (t.type === 'despesa' && t.splits && t.splits.length > 0) {
-                          const paidSplitsSum = t.splits.reduce((sSum: number, s: any) => sSum + (s.status === 'pago' ? Number(s.amount || 0) : 0), 0);
+                        const parsed = parseSplitsSafe(t.splits);
+                        if (t.type === 'despesa' && parsed.length > 0) {
+                          const paidSplitsSum = parsed.reduce((sSum, s) => sSum + (s.status === 'pago' ? Number(s.amount || 0) : 0), 0);
                           return sum + Math.min(Number(t.amount || 0), paidSplitsSum);
                         }
                         return sum;
@@ -5132,14 +5459,15 @@ Escalas GMNL ${year}`;
                                     const generalItems: any[] = [];
 
                                     invoiceItems.forEach(t => {
-                                        const hasSplits = Array.isArray(t.splits) && t.splits.length > 0;
+                                        const parsedPdfSplits = parseSplitsSafe(t.splits);
+                                        const hasSplits = parsedPdfSplits.length > 0;
                                         const tCard = finAccounts.find(a => a.id === t.account_id);
                                         const tCardName = tCard?.name || 'N/A';
                                         const tDueDay = isCardDueOnPurchaseDate(tCard) ? 'Na compra' : (tCard?.due_day || '--');
                                         const signedFactor = t.type === 'receita' ? -1 : 1;
                                         
                                         if (hasSplits) {
-                                            t.splits!.forEach((s: any) => {
+                                            parsedPdfSplits.forEach((s) => {
                                                 if (s.name && s.name.trim()) {
                                                     const personName = s.name.trim();
                                                     const displayName = availablePeople.find(p => p.toLowerCase() === personName.toLowerCase()) || personName;
@@ -5226,6 +5554,35 @@ Escalas GMNL ${year}`;
                                 subtitle={totalPending > 0 ? "Aguardando liquidação" : "Fatura quitada"}
                               />
                             </div>
+                            {invoicePeopleList.length > 0 && (
+                              <div className="pt-3 border-t border-indigo-100 dark:border-indigo-500/20 flex flex-wrap items-center gap-2">
+                                <span className="text-[10px] font-bold uppercase tracking-wider text-indigo-700 dark:text-indigo-300 mr-1">
+                                  Por responsável:
+                                </span>
+                                {invoicePeopleList.map((pItem) => {
+                                  const isSelected = selectedPersonFilter.toLowerCase() === pItem.name.toLowerCase();
+                                  return (
+                                    <button
+                                      key={pItem.name}
+                                      type="button"
+                                      onClick={() => setSelectedPersonFilter(isSelected ? 'all' : pItem.name)}
+                                      className={cn(
+                                        "px-2.5 py-1 rounded-xl border text-[11px] font-bold transition-all cursor-pointer tabular-nums",
+                                        isSelected
+                                          ? "bg-indigo-600 text-white border-indigo-600 shadow-xs"
+                                          : "bg-white/90 dark:bg-zinc-900 text-indigo-900 dark:text-indigo-200 border-indigo-200/80 dark:border-indigo-500/30 hover:border-indigo-400"
+                                      )}
+                                      title="Clique para filtrar esta fatura por responsável"
+                                    >
+                                      {pItem.name}: R$ {pItem.total.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                      {pItem.pending > 0 && pItem.pending < pItem.total
+                                        ? ` (Pend R$ ${pItem.pending.toLocaleString('pt-BR', { minimumFractionDigits: 2 })})`
+                                        : ''}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
                           </div>
 
                           <div className="space-y-2">
@@ -5514,12 +5871,56 @@ Escalas GMNL ${year}`;
                     amount: Number(s.amount || 0),
                   }));
 
+                  const getEffectiveAllocationMatrix = (): FinancialPurchaseAllocation[] => {
+                    const namedResps = effectiveRespsForCheck.filter((r) => String(r.name || '').trim().length > 0);
+                    if (namedResps.length === 0 || effectivePartsForCheck.length === 0) return [];
+                    if (effectivePartsForCheck.length === 1) {
+                      const onlyP = effectivePartsForCheck[0];
+                      return namedResps.map((r) => ({
+                        responsible_name: String(r.name).trim(),
+                        part_id: onlyP.part_id,
+                        payment_method: onlyP.payment_method,
+                        account_id: onlyP.account_id,
+                        amount: round2(Number(r.amount || 0)),
+                      }));
+                    }
+                    if (!finTransactionForm.allocationsTouched) {
+                      return distributeAllocationsMatrixCents(namedResps, effectivePartsForCheck);
+                    }
+                    const grid: FinancialPurchaseAllocation[] = [];
+                    for (const r of namedResps) {
+                      const rName = String(r.name).trim();
+                      for (const p of effectivePartsForCheck) {
+                        const existing = finTransactionForm.allocations.find(
+                          (a) =>
+                            a.responsible_name.trim().toLowerCase() === rName.toLowerCase() &&
+                            a.part_id === p.part_id
+                        );
+                        grid.push({
+                          responsible_name: rName,
+                          part_id: p.part_id,
+                          payment_method: p.payment_method,
+                          account_id: p.account_id,
+                          amount: round2(Number(existing?.amount || 0)),
+                        });
+                      }
+                    }
+                    return grid;
+                  };
+
+                  const effectiveAllocationsForCheck = isExpenseSplitFlow
+                    ? getEffectiveAllocationMatrix()
+                    : [];
+                  const hasNamedResps = effectiveRespsForCheck.some((r) => String(r.name || '').trim().length > 0);
+
                   const divisionCheck = isExpenseSplitFlow
                     ? validatePurchaseDivisions({
                         netAmount: netVal,
                         responsibles: effectiveRespsForCheck,
                         paymentParts: effectivePartsForCheck,
+                        allocations: hasNamedResps ? effectiveAllocationsForCheck : undefined,
                         requirePayments: true,
+                        requireAllocations: hasNamedResps,
                       })
                     : validatePurchaseDivisions({
                         netAmount: netVal,
@@ -5531,6 +5932,8 @@ Escalas GMNL ${year}`;
                   const paymentsSum = divisionCheck.paymentsSum;
                   const paymentsRemaining = divisionCheck.paymentsRemaining;
                   const responsiblesRemaining = divisionCheck.responsiblesRemaining;
+                  const allocationsSum = divisionCheck.allocationsSum;
+                  const allocationsRemaining = divisionCheck.allocationsRemaining;
                   const pctSum = round2(
                     finTransactionForm.splits.reduce((s, sp) => s + (Number(sp.percentage) || 0), 0)
                   );
@@ -6461,6 +6864,303 @@ Escalas GMNL ${year}`;
                               </div>
                             )}
                           </div>
+
+                          {/* BLOCO 3: MATRIZ CRUZADA RESPONSÁVEL × FORMA DE PAGAMENTO */}
+                          {finTransactionForm.splits.some((s) => String(s.name || '').trim().length > 0) &&
+                            finTransactionForm.payment_parts.length >= 2 && (
+                              <div className="pt-4 border-t border-black/[0.06] dark:border-white/[0.07] space-y-3">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <LayoutGrid size={15} className="text-indigo-600 dark:text-indigo-400" />
+                                    <span className="text-xs font-bold uppercase tracking-wider text-gray-700 dark:text-zinc-200">
+                                      Distribuição Cruzada (Responsável × Forma)
+                                    </span>
+                                    <span
+                                      className={cn(
+                                        "text-[11px] font-bold px-2.5 py-0.5 rounded-full tabular-nums",
+                                        Math.abs(allocationsRemaining) <= 0.005 &&
+                                          Object.keys(divisionCheck.rowErrors).length === 0 &&
+                                          Object.keys(divisionCheck.colErrors).length === 0 &&
+                                          netVal > 0
+                                          ? "bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                          : allocationsRemaining < -0.005
+                                          ? "bg-red-50 dark:bg-red-500/15 text-red-700 dark:text-red-300"
+                                          : "bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                                      )}
+                                    >
+                                      {Math.abs(allocationsRemaining) <= 0.005 &&
+                                      Object.keys(divisionCheck.rowErrors).length === 0 &&
+                                      Object.keys(divisionCheck.colErrors).length === 0 &&
+                                      netVal > 0
+                                        ? 'Matriz fechada ✓'
+                                        : allocationsRemaining > 0
+                                        ? `Falta R$ ${allocationsRemaining.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`
+                                        : `Excede R$ ${Math.abs(allocationsRemaining).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`}
+                                    </span>
+                                  </div>
+
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const named = effectiveRespsForCheck.filter((r) => String(r.name || '').trim().length > 0);
+                                        const distributed = distributeAllocationsMatrixCents(named, effectivePartsForCheck);
+                                        setFinTransactionForm((prev) => ({
+                                          ...prev,
+                                          allocations: distributed,
+                                          allocationsTouched: true,
+                                        }));
+                                      }}
+                                      className="px-2.5 py-1.5 rounded-xl bg-white dark:bg-zinc-900 border border-black/[0.08] dark:border-white/[0.1] text-[11px] font-bold text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-500/10 cursor-pointer"
+                                    >
+                                      Distribuir proporcionalmente
+                                    </button>
+                                    {finTransactionForm.allocationsTouched && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          const named = effectiveRespsForCheck.filter((r) => String(r.name || '').trim().length > 0);
+                                          const curGrid = effectiveAllocationsForCheck;
+                                          const nextNet = round2(curGrid.reduce((s, a) => s + Number(a.amount || 0), 0));
+                                          setFinTransactionForm((prev) => {
+                                            const nextSplits = prev.splits.map((sp) => {
+                                              const spName = String(sp.name || '').trim().toLowerCase();
+                                              if (!spName) return sp;
+                                              const rowSum = round2(
+                                                curGrid
+                                                  .filter((a) => a.responsible_name.trim().toLowerCase() === spName)
+                                                  .reduce((s, a) => s + Number(a.amount || 0), 0)
+                                              );
+                                              return {
+                                                ...sp,
+                                                amount: rowSum,
+                                                percentage: nextNet > 0 ? Number(((rowSum / nextNet) * 100).toFixed(2)) : 0,
+                                              };
+                                            });
+                                            const nextParts = prev.payment_parts.map((p, idx) => {
+                                              const pKey = p.part_id || `part_${idx + 1}`;
+                                              const colSum = round2(
+                                                curGrid
+                                                  .filter((a) => a.part_id === pKey)
+                                                  .reduce((s, a) => s + Number(a.amount || 0), 0)
+                                              );
+                                              return {
+                                                ...p,
+                                                amount: colSum.toFixed(2),
+                                                amountTouched: true,
+                                              };
+                                            });
+                                            return {
+                                              ...prev,
+                                              splits: nextSplits,
+                                              payment_parts: nextParts,
+                                            };
+                                          });
+                                        }}
+                                        className="px-2.5 py-1.5 rounded-xl bg-white dark:bg-zinc-900 border border-black/[0.08] dark:border-white/[0.1] text-[11px] font-bold text-gray-700 dark:text-zinc-200 hover:bg-gray-50 dark:hover:bg-zinc-800 cursor-pointer"
+                                        title="Atualiza os totais dos responsáveis e formas de pagamento usando os valores digitados na matriz"
+                                      >
+                                        Sincronizar totais pela matriz
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+
+                                <div className="overflow-x-auto rounded-2xl bg-white dark:bg-[#1c1c1e] border border-black/[0.06] dark:border-white/[0.08] shadow-xs">
+                                  <table className="w-full text-left border-collapse text-xs tabular-nums">
+                                    <thead>
+                                      <tr className="border-b border-black/[0.06] dark:border-white/[0.06] bg-gray-50/70 dark:bg-white/[0.02]">
+                                        <th className="py-2.5 px-3 font-bold text-gray-700 dark:text-zinc-200">Responsável</th>
+                                        {effectivePartsForCheck.map((part, pIdx) => {
+                                          const pAcc = finAccounts.find((a) => String(a.id) === String(part.account_id));
+                                          return (
+                                            <th key={part.part_id || pIdx} className="py-2.5 px-2.5 text-right font-bold text-gray-700 dark:text-zinc-200 whitespace-nowrap">
+                                              <span className="block">{pAcc?.name || getPaymentMethodLabel(part.payment_method)}</span>
+                                              <span className="text-[10px] font-medium text-gray-400 dark:text-zinc-400">
+                                                {getPaymentMethodLabel(part.payment_method)}
+                                                {part.installments > 1 ? ` ${part.installments}x` : ''} • R$ {part.amount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                              </span>
+                                            </th>
+                                          );
+                                        })}
+                                        <th className="py-2.5 px-3 text-right font-bold text-gray-800 dark:text-zinc-100 whitespace-nowrap">
+                                          Total Resp.
+                                        </th>
+                                      </tr>
+                                    </thead>
+                                    <tbody>
+                                      {finTransactionForm.splits
+                                        .filter((s) => String(s.name || '').trim().length > 0)
+                                        .map((sp, rIdx) => {
+                                          const rName = String(sp.name).trim();
+                                          const rKey = rName.toLowerCase();
+                                          const targetRespAmt = round2(Number(sp.amount || 0));
+                                          const rowSum = round2(
+                                            effectivePartsForCheck.reduce((s, p) => {
+                                              const cell = effectiveAllocationsForCheck.find(
+                                                (a) => a.responsible_name.toLowerCase() === rKey && a.part_id === p.part_id
+                                              );
+                                              return s + Number(cell?.amount || 0);
+                                            }, 0)
+                                          );
+                                          const rowMatches = Math.abs(rowSum - targetRespAmt) <= 0.005;
+
+                                          return (
+                                            <tr key={`${rKey}_${rIdx}`} className="border-b border-black/[0.04] dark:border-white/[0.05]">
+                                              <td className="py-2 px-3 font-semibold text-gray-800 dark:text-zinc-100 whitespace-nowrap">
+                                                {rName}
+                                                <span className="block text-[10px] font-normal text-gray-400 dark:text-zinc-500">
+                                                  Meta: R$ {targetRespAmt.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                                </span>
+                                              </td>
+                                              {effectivePartsForCheck.map((part) => {
+                                                const cell = effectiveAllocationsForCheck.find(
+                                                  (a) => a.responsible_name.toLowerCase() === rKey && a.part_id === part.part_id
+                                                );
+                                                return (
+                                                  <td key={part.part_id} className="py-2 px-2 text-right">
+                                                    <input
+                                                      type="number"
+                                                      step="0.01"
+                                                      min="0"
+                                                      className="w-24 sm:w-28 h-9 px-2.5 text-right bg-[#f5f5f7] dark:bg-zinc-900 border border-black/[0.08] dark:border-white/[0.08] rounded-xl text-xs font-bold text-gray-900 dark:text-zinc-100 tabular-nums focus:outline-none focus:ring-2 focus:ring-indigo-500/25 focus:border-indigo-500"
+                                                      value={cell?.amount ?? 0}
+                                                      onChange={(e) => {
+                                                        const nextVal = Math.max(0, Number(e.target.value) || 0);
+                                                        const baseGrid = [...effectiveAllocationsForCheck];
+                                                        const existingIdx = baseGrid.findIndex(
+                                                          (a) =>
+                                                            a.responsible_name.toLowerCase() === rKey &&
+                                                            a.part_id === part.part_id
+                                                        );
+                                                        if (existingIdx >= 0) {
+                                                          baseGrid[existingIdx] = {
+                                                            ...baseGrid[existingIdx],
+                                                            amount: nextVal,
+                                                          };
+                                                        } else {
+                                                          baseGrid.push({
+                                                            responsible_name: rName,
+                                                            part_id: part.part_id,
+                                                            payment_method: part.payment_method,
+                                                            account_id: part.account_id,
+                                                            amount: nextVal,
+                                                          });
+                                                        }
+                                                        setFinTransactionForm((prev) => ({
+                                                          ...prev,
+                                                          allocations: baseGrid,
+                                                          allocationsTouched: true,
+                                                        }));
+                                                      }}
+                                                    />
+                                                  </td>
+                                                );
+                                              })}
+                                              <td className="py-2 px-3 text-right whitespace-nowrap">
+                                                <span
+                                                  className={cn(
+                                                    "font-bold",
+                                                    rowMatches
+                                                      ? "text-emerald-600 dark:text-emerald-400"
+                                                      : "text-red-600 dark:text-red-400"
+                                                  )}
+                                                >
+                                                  R$ {rowSum.toLocaleString('pt-BR', { minimumFractionDigits: 2 })} {rowMatches ? '✓' : ''}
+                                                </span>
+                                                {!rowMatches && (
+                                                  <span className="block text-[10px] font-semibold text-red-500">
+                                                    Esperado: R$ {targetRespAmt.toFixed(2)}
+                                                  </span>
+                                                )}
+                                              </td>
+                                            </tr>
+                                          );
+                                        })}
+                                    </tbody>
+                                    <tfoot>
+                                      <tr className="bg-gray-50/70 dark:bg-white/[0.02] font-bold">
+                                        <td className="py-2.5 px-3 text-gray-700 dark:text-zinc-200">Total Forma</td>
+                                        {effectivePartsForCheck.map((part) => {
+                                          const colSum = round2(
+                                            effectiveAllocationsForCheck
+                                              .filter((a) => a.part_id === part.part_id)
+                                              .reduce((s, a) => s + Number(a.amount || 0), 0)
+                                          );
+                                          const colMatches = Math.abs(colSum - part.amount) <= 0.005;
+                                          return (
+                                            <td key={part.part_id} className="py-2.5 px-2.5 text-right whitespace-nowrap">
+                                              <span
+                                                className={cn(
+                                                  colMatches
+                                                    ? "text-emerald-600 dark:text-emerald-400"
+                                                    : "text-red-600 dark:text-red-400"
+                                                )}
+                                              >
+                                                R$ {colSum.toLocaleString('pt-BR', { minimumFractionDigits: 2 })} {colMatches ? '✓' : ''}
+                                              </span>
+                                            </td>
+                                          );
+                                        })}
+                                        <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                                          <span
+                                            className={cn(
+                                              Math.abs(allocationsSum - netVal) <= 0.005
+                                                ? "text-indigo-600 dark:text-indigo-400"
+                                                : "text-red-600 dark:text-red-400"
+                                            )}
+                                          >
+                                            R$ {allocationsSum.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                          </span>
+                                        </td>
+                                      </tr>
+                                    </tfoot>
+                                  </table>
+                                </div>
+                              </div>
+                            )}
+
+                          {/* 3 Independent Validation Summary & Error Banner */}
+                          {netVal > 0 && (
+                            <div className="flex flex-wrap gap-2 pt-2 text-[11px] font-semibold tabular-nums">
+                              <span
+                                className={cn(
+                                  "px-2.5 py-1 rounded-lg border",
+                                  Math.abs(paymentsRemaining) <= 0.005
+                                    ? "bg-emerald-50/70 dark:bg-emerald-500/10 border-emerald-200 dark:border-emerald-500/30 text-emerald-700 dark:text-emerald-300"
+                                    : "bg-amber-50/70 dark:bg-amber-500/10 border-amber-200 dark:border-amber-500/30 text-amber-700 dark:text-amber-300"
+                                )}
+                              >
+                                Pagamentos: R$ {paymentsSum.toLocaleString('pt-BR', { minimumFractionDigits: 2 })} / R$ {netVal.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                              </span>
+                              {hasNamedResps && (
+                                <>
+                                  <span
+                                    className={cn(
+                                      "px-2.5 py-1 rounded-lg border",
+                                      Math.abs(responsiblesRemaining) <= 0.005
+                                        ? "bg-emerald-50/70 dark:bg-emerald-500/10 border-emerald-200 dark:border-emerald-500/30 text-emerald-700 dark:text-emerald-300"
+                                        : "bg-amber-50/70 dark:bg-amber-500/10 border-amber-200 dark:border-amber-500/30 text-amber-700 dark:text-amber-300"
+                                    )}
+                                  >
+                                    Responsáveis: R$ {splitsSum.toLocaleString('pt-BR', { minimumFractionDigits: 2 })} / R$ {netVal.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                  </span>
+                                  <span
+                                    className={cn(
+                                      "px-2.5 py-1 rounded-lg border",
+                                      Math.abs(allocationsRemaining) <= 0.005 &&
+                                        Object.keys(divisionCheck.rowErrors).length === 0 &&
+                                        Object.keys(divisionCheck.colErrors).length === 0
+                                        ? "bg-emerald-50/70 dark:bg-emerald-500/10 border-emerald-200 dark:border-emerald-500/30 text-emerald-700 dark:text-emerald-300"
+                                        : "bg-amber-50/70 dark:bg-amber-500/10 border-amber-200 dark:border-amber-500/30 text-amber-700 dark:text-amber-300"
+                                    )}
+                                  >
+                                    Interseções: R$ {allocationsSum.toLocaleString('pt-BR', { minimumFractionDigits: 2 })} / R$ {netVal.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                  </span>
+                                </>
+                              )}
+                            </div>
+                          )}
 
                           {/* Real-time Validation Banner */}
                           {netVal > 0 && !divisionCheck.valid && divisionCheck.error && (

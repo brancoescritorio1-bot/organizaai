@@ -131,6 +131,14 @@ export interface FinancialPaymentPart {
   status?: 'pago' | 'pendente';
 }
 
+export interface FinancialPurchaseAllocation {
+  responsible_name: string;
+  part_id: string;
+  payment_method?: PaymentMethodType | string;
+  account_id?: number | null;
+  amount: number;
+}
+
 export interface FinancialTransaction {
   id: number;
   description: string;
@@ -156,6 +164,7 @@ export interface FinancialTransaction {
   payment_part_id?: string | null;
   responsavel_pagamento?: string | null;
   payment_parts?: FinancialPaymentPart[];
+  allocations?: FinancialPurchaseAllocation[];
   splits?: FinancialTransactionSplit[];
   financial_categories?: { name: string } | null;
   financial_accounts?: { name: string } | null;

@@ -2,6 +2,7 @@ import {
   FinancialAccount,
   FinancialCategory,
   FinancialPaymentPart,
+  FinancialPurchaseAllocation,
   FinancialTransaction,
   FinancialTransactionSplit,
   PaymentMethodType,
@@ -265,6 +266,7 @@ export interface CompositePurchaseMeta {
     installments: number;
     status?: 'pago' | 'pendente';
   }>;
+  allocations?: FinancialPurchaseAllocation[];
 }
 
 function parseRawSplitsArray(rawSplits: unknown): any[] {
@@ -448,6 +450,93 @@ export function distributeByPercentagesCents(
   return rawCents.map((c) => Number((Math.round(c) / 100).toFixed(2)));
 }
 
+/**
+ * Distributes (Responsible x PaymentPart) cross-matrix using exact integer cents so that:
+ * - Every row sum equals responsible.amount exactly
+ * - Every column sum equals paymentPart.amount exactly
+ * Uses largest fractional remainder matching over remaining row/col deficits.
+ */
+export function distributeAllocationsMatrixCents(
+  responsibles: Array<{ name: string; amount: number }>,
+  paymentParts: Array<{ part_id?: string; payment_method?: string; account_id?: number | null; amount: number }>
+): FinancialPurchaseAllocation[] {
+  const cleanResps = responsibles.filter((r) => String(r.name || '').trim().length > 0);
+  if (cleanResps.length === 0 || paymentParts.length === 0) return [];
+
+  if (paymentParts.length === 1) {
+    const onlyPart = paymentParts[0];
+    const partId = onlyPart.part_id || 'part_1';
+    return cleanResps.map((r) => ({
+      responsible_name: String(r.name).trim(),
+      part_id: partId,
+      payment_method: onlyPart.payment_method,
+      account_id: onlyPart.account_id ?? null,
+      amount: round2(Math.max(0, Number(r.amount || 0))),
+    }));
+  }
+
+  const rowCents = cleanResps.map((r) => Math.max(0, Math.round(Number(r.amount || 0) * 100)));
+  const colCents = paymentParts.map((p) => Math.max(0, Math.round(Number(p.amount || 0) * 100)));
+  const totalRowCents = rowCents.reduce((s, c) => s + c, 0);
+  const totalColCents = colCents.reduce((s, c) => s + c, 0);
+  const denom = Math.max(1, totalColCents || totalRowCents);
+
+  const m = cleanResps.length;
+  const n = paymentParts.length;
+  const matrix: number[][] = Array.from({ length: m }, () => Array(n).fill(0));
+  const candidates: Array<{ i: number; j: number; frac: number }> = [];
+
+  for (let i = 0; i < m; i++) {
+    for (let j = 0; j < n; j++) {
+      const exact = (rowCents[i] * colCents[j]) / denom;
+      const floored = Math.floor(exact);
+      matrix[i][j] = floored;
+      candidates.push({ i, j, frac: exact - floored });
+    }
+  }
+
+  if (totalRowCents === totalColCents && totalRowCents > 0) {
+    const rowDef = rowCents.map((r, i) => r - matrix[i].reduce((s, v) => s + v, 0));
+    const colDef = colCents.map((c, j) => c - matrix.reduce((s, row) => s + row[j], 0));
+    candidates.sort((a, b) => b.frac - a.frac);
+
+    for (const cand of candidates) {
+      if (rowDef[cand.i] > 0 && colDef[cand.j] > 0) {
+        matrix[cand.i][cand.j] += 1;
+        rowDef[cand.i] -= 1;
+        colDef[cand.j] -= 1;
+      }
+    }
+
+    // Safety pass in case any unit deficit remains
+    for (let i = 0; i < m; i++) {
+      while (rowDef[i] > 0) {
+        const j = colDef.findIndex((d) => d > 0);
+        if (j === -1) break;
+        matrix[i][j] += 1;
+        rowDef[i] -= 1;
+        colDef[j] -= 1;
+      }
+    }
+  }
+
+  const result: FinancialPurchaseAllocation[] = [];
+  for (let i = 0; i < m; i++) {
+    const rName = String(cleanResps[i].name).trim();
+    for (let j = 0; j < n; j++) {
+      const part = paymentParts[j];
+      result.push({
+        responsible_name: rName,
+        part_id: part.part_id || `part_${j + 1}`,
+        payment_method: part.payment_method,
+        account_id: part.account_id ?? null,
+        amount: Number((matrix[i][j] / 100).toFixed(2)),
+      });
+    }
+  }
+  return result;
+}
+
 export interface PurchaseDivisionValidationResult {
   valid: boolean;
   error?: string;
@@ -456,13 +545,19 @@ export interface PurchaseDivisionValidationResult {
   responsiblesRemaining: number;
   paymentsSum: number;
   paymentsRemaining: number;
+  allocationsSum: number;
+  allocationsRemaining: number;
+  rowErrors: Record<string, string>;
+  colErrors: Record<string, string>;
 }
 
 export function validatePurchaseDivisions(params: {
   netAmount: number;
   responsibles?: FinancialTransactionSplit[];
   paymentParts?: FinancialPaymentPart[];
+  allocations?: FinancialPurchaseAllocation[];
   requirePayments?: boolean;
+  requireAllocations?: boolean;
 }): PurchaseDivisionValidationResult {
   const netAmount = round2(Number(params.netAmount || 0));
   const netCents = Math.round(netAmount * 100);
@@ -472,10 +567,32 @@ export function validatePurchaseDivisions(params: {
   const respCents = responsibles.reduce((s, r) => s + Math.round((Number(r.amount) || 0) * 100), 0);
   const payCents = paymentParts.reduce((s, p) => s + Math.round((Number(p.amount) || 0) * 100), 0);
 
+  const hasExplicitAllocations = Array.isArray(params.allocations);
+  const effectiveAllocations: FinancialPurchaseAllocation[] = hasExplicitAllocations
+    ? params.allocations!
+    : responsibles.length > 0 && paymentParts.length === 1
+    ? responsibles.map((r) => ({
+        responsible_name: String(r.name || '').trim(),
+        part_id: paymentParts[0].part_id || 'part_1',
+        payment_method: paymentParts[0].payment_method,
+        account_id: paymentParts[0].account_id ?? null,
+        amount: round2(Number(r.amount || 0)),
+      }))
+    : [];
+
+  const allocCents = effectiveAllocations.reduce(
+    (s, a) => s + Math.round((Number(a.amount) || 0) * 100),
+    0
+  );
+
   const responsiblesSum = Number((respCents / 100).toFixed(2));
   const responsiblesRemaining = Number(((netCents - respCents) / 100).toFixed(2));
   const paymentsSum = Number((payCents / 100).toFixed(2));
   const paymentsRemaining = Number(((netCents - payCents) / 100).toFixed(2));
+  const allocationsSum = Number((allocCents / 100).toFixed(2));
+  const allocationsRemaining = Number(((netCents - allocCents) / 100).toFixed(2));
+  const rowErrors: Record<string, string> = {};
+  const colErrors: Record<string, string> = {};
 
   const fail = (error: string): PurchaseDivisionValidationResult => ({
     valid: false,
@@ -485,6 +602,10 @@ export function validatePurchaseDivisions(params: {
     responsiblesRemaining,
     paymentsSum,
     paymentsRemaining,
+    allocationsSum,
+    allocationsRemaining,
+    rowErrors,
+    colErrors,
   });
 
   if (!Number.isFinite(netAmount) || netCents <= 0) {
@@ -544,6 +665,64 @@ export function validatePurchaseDivisions(params: {
     );
   }
 
+  const shouldCheckMatrix =
+    responsibles.length > 0 &&
+    paymentParts.length > 0 &&
+    (Boolean(params.requireAllocations) || hasExplicitAllocations || paymentParts.length >= 2);
+
+  if (shouldCheckMatrix && (hasExplicitAllocations || params.requireAllocations)) {
+    for (const a of effectiveAllocations) {
+      const aAmt = Number(a.amount);
+      if (!Number.isFinite(aAmt) || aAmt < 0) {
+        return fail('Não são permitidos valores negativos na distribuição entre responsáveis e pagamentos.');
+      }
+    }
+
+    // Check per-row sums against each responsible's total
+    const rowSumCents = new Map<string, number>();
+    const colSumCents = new Map<string, number>();
+    for (const a of effectiveAllocations) {
+      const rKey = String(a.responsible_name || '').trim().toLowerCase();
+      const pKey = String(a.part_id || '');
+      const c = Math.round((Number(a.amount) || 0) * 100);
+      rowSumCents.set(rKey, (rowSumCents.get(rKey) || 0) + c);
+      colSumCents.set(pKey, (colSumCents.get(pKey) || 0) + c);
+    }
+
+    let firstMatrixError: string | undefined;
+    for (const r of responsibles) {
+      const rKey = String(r.name || '').trim().toLowerCase();
+      const targetCents = Math.round((Number(r.amount) || 0) * 100);
+      const actualCents = rowSumCents.get(rKey) || 0;
+      if (actualCents !== targetCents) {
+        const msg = `${r.name}: matriz soma R$ ${(actualCents / 100).toFixed(2)} (esperado R$ ${(targetCents / 100).toFixed(2)})`;
+        rowErrors[rKey] = msg;
+        if (!firstMatrixError) firstMatrixError = `Divergência na matriz para ${msg}.`;
+      }
+    }
+
+    paymentParts.forEach((p, idx) => {
+      const pKey = String(p.part_id || `part_${idx + 1}`);
+      const targetCents = Math.round((Number(p.amount) || 0) * 100);
+      const actualCents = colSumCents.get(pKey) || 0;
+      if (actualCents !== targetCents) {
+        const msg = `Forma #${idx + 1}: matriz soma R$ ${(actualCents / 100).toFixed(2)} (esperado R$ ${(targetCents / 100).toFixed(2)})`;
+        colErrors[pKey] = msg;
+        if (!firstMatrixError) firstMatrixError = `Divergência na matriz em ${msg}.`;
+      }
+    });
+
+    if (allocCents !== netCents) {
+      return fail(
+        firstMatrixError ||
+          `A soma das interseções (${allocationsSum.toFixed(2)}) deve ser igual ao total da compra (R$ ${netAmount.toFixed(2)}).`
+      );
+    }
+    if (firstMatrixError) {
+      return fail(firstMatrixError);
+    }
+  }
+
   return {
     valid: true,
     netAmount,
@@ -551,6 +730,10 @@ export function validatePurchaseDivisions(params: {
     responsiblesRemaining,
     paymentsSum,
     paymentsRemaining,
+    allocationsSum: shouldCheckMatrix ? allocationsSum : netAmount,
+    allocationsRemaining: shouldCheckMatrix ? allocationsRemaining : 0,
+    rowErrors,
+    colErrors,
   };
 }
 
@@ -662,6 +845,7 @@ export interface ResolvedPurchaseGroup {
   splits: FinancialTransactionSplit[];
   responsibleMode: 'value' | 'percent';
   paymentParts: ResolvedPaymentPart[];
+  allocations: FinancialPurchaseAllocation[];
   paidCount: number;
   pendingCount: number;
   paidAmount: number;
@@ -778,6 +962,48 @@ export function resolvePurchaseGroup(
 
     const maxInstallments = paymentParts.reduce((mx, p) => Math.max(mx, Number(p.installments || 1)), 1);
 
+    // Reconstruct cross-allocations (Responsible x PaymentPart)
+    let allocations: FinancialPurchaseAllocation[] = [];
+    if (Array.isArray(meta?.allocations) && meta!.allocations!.length > 0) {
+      allocations = meta!.allocations!.map((a) => ({
+        responsible_name: String(a.responsible_name || '').trim(),
+        part_id: String(a.part_id || ''),
+        payment_method: a.payment_method,
+        account_id: a.account_id ?? null,
+        amount: round2(Number(a.amount || 0)),
+      }));
+    } else if (splits.length > 0 && paymentParts.length > 0) {
+      const fromChildren: FinancialPurchaseAllocation[] = [];
+      for (const part of paymentParts) {
+        const partTotalsByPerson = new Map<string, { name: string; cents: number }>();
+        for (const ch of part.children) {
+          for (const sp of parseSplitsSafe(ch.splits)) {
+            const key = sp.name.toLowerCase();
+            const prev = partTotalsByPerson.get(key) || { name: sp.name, cents: 0 };
+            prev.cents += Math.round(Number(sp.amount || 0) * 100);
+            partTotalsByPerson.set(key, prev);
+          }
+        }
+        if (partTotalsByPerson.size > 0) {
+          for (const sp of splits) {
+            const matched = partTotalsByPerson.get(sp.name.toLowerCase());
+            fromChildren.push({
+              responsible_name: sp.name,
+              part_id: part.part_id,
+              payment_method: part.payment_method,
+              account_id: part.account_id ?? null,
+              amount: matched ? Number((matched.cents / 100).toFixed(2)) : 0,
+            });
+          }
+        }
+      }
+      if (fromChildren.length > 0) {
+        allocations = fromChildren;
+      } else {
+        allocations = distributeAllocationsMatrixCents(splits, paymentParts);
+      }
+    }
+
     return {
       parentId,
       anchor: parentTx,
@@ -792,6 +1018,7 @@ export function resolvePurchaseGroup(
       splits,
       responsibleMode: meta?.responsible_mode || (splits.some((s) => s.allocation_mode === 'percent') ? 'percent' : 'value'),
       paymentParts,
+      allocations,
       paidCount,
       pendingCount,
       paidAmount,
@@ -807,6 +1034,19 @@ export function resolvePurchaseGroup(
     const gross = tx.gross_amount != null ? round2(Number(tx.gross_amount)) : round2(amt + discount);
     const isPaid = tx.status === 'pago';
     const splits = parseSplitsSafe(tx.splits);
+    const singleParts: ResolvedPaymentPart[] = [
+      {
+        part_id: 'part_1',
+        payment_method: tx.payment_method || 'outro',
+        account_id: tx.account_id ?? null,
+        amount: amt,
+        installments: 1,
+        status: isPaid ? 'pago' : 'pendente',
+        children: [tx],
+        paidCount: isPaid ? 1 : 0,
+        pendingCount: isPaid ? 0 : 1,
+      },
+    ];
     return {
       parentId: tx.id,
       anchor: tx,
@@ -820,19 +1060,8 @@ export function resolvePurchaseGroup(
       totalInstallments: 1,
       splits,
       responsibleMode: splits.some((s) => s.allocation_mode === 'percent') ? 'percent' : 'value',
-      paymentParts: [
-        {
-          part_id: 'part_1',
-          payment_method: tx.payment_method || 'outro',
-          account_id: tx.account_id ?? null,
-          amount: amt,
-          installments: 1,
-          status: isPaid ? 'pago' : 'pendente',
-          children: [tx],
-          paidCount: isPaid ? 1 : 0,
-          pendingCount: isPaid ? 0 : 1,
-        },
-      ],
+      paymentParts: singleParts,
+      allocations: distributeAllocationsMatrixCents(splits, singleParts),
       paidCount: isPaid ? 1 : 0,
       pendingCount: isPaid ? 0 : 1,
       paidAmount: paid,
@@ -906,6 +1135,20 @@ export function resolvePurchaseGroup(
   const consolidatedStatus: ConsolidatedPurchaseStatus =
     pendingCount === 0 ? 'quitada' : paidCount > 0 || paidAmount > 0 ? 'parcial' : 'pendente';
 
+  const instParts: ResolvedPaymentPart[] = [
+    {
+      part_id: 'part_1',
+      payment_method: anchor.payment_method || 'credito',
+      account_id: anchor.account_id ?? null,
+      amount: totalAmount,
+      installments: totalInstallments,
+      status: pendingCount === 0 ? 'pago' : 'pendente',
+      children: safeSiblings,
+      paidCount,
+      pendingCount,
+    },
+  ];
+
   return {
     parentId,
     anchor,
@@ -919,19 +1162,8 @@ export function resolvePurchaseGroup(
     totalInstallments,
     splits,
     responsibleMode: 'value',
-    paymentParts: [
-      {
-        part_id: 'part_1',
-        payment_method: anchor.payment_method || 'credito',
-        account_id: anchor.account_id ?? null,
-        amount: totalAmount,
-        installments: totalInstallments,
-        status: pendingCount === 0 ? 'pago' : 'pendente',
-        children: safeSiblings,
-        paidCount,
-        pendingCount,
-      },
-    ],
+    paymentParts: instParts,
+    allocations: distributeAllocationsMatrixCents(splits, instParts),
     paidCount,
     pendingCount,
     paidAmount,
@@ -1008,11 +1240,47 @@ export interface AccountSummaryItem {
   responsibles: Record<string, number>;
 }
 
+export interface ResponsibleAccountBreakdown {
+  account_id: number | null;
+  account_name: string;
+  account_type: string;
+  total: number;
+  paid: number;
+  pending: number;
+}
+
+export interface ResponsibleMethodBreakdown {
+  method: string;
+  label: string;
+  total: number;
+  paid: number;
+  pending: number;
+}
+
 export interface ResponsibleDetailItem {
   name: string;
   total: number;
   paid: number;
   pending: number;
+  by_account?: Record<string, ResponsibleAccountBreakdown>;
+  by_payment_method?: Record<string, ResponsibleMethodBreakdown>;
+}
+
+export interface PaymentMethodSummaryItem {
+  method: string;
+  label: string;
+  total: number;
+  paid: number;
+  pending: number;
+}
+
+export interface CardResponsibilityMatrixItem {
+  account_id: number;
+  account_name: string;
+  total: number;
+  paid: number;
+  pending: number;
+  by_responsible: Record<string, { total: number; paid: number; pending: number }>;
 }
 
 export interface ComputedFinancialDashboard {
@@ -1036,6 +1304,8 @@ export interface ComputedFinancialDashboard {
   expenses_by_category: Array<{ category_id: number | null; name: string; value: number }>;
   responsibility_summary: Record<string, number>;
   responsibility_details: ResponsibleDetailItem[];
+  payment_method_summary: PaymentMethodSummaryItem[];
+  card_responsibility_matrix: CardResponsibilityMatrixItem[];
   accounts_summary: AccountSummaryItem[];
   transactions: FinancialTransaction[];
   accounts: FinancialAccount[];
@@ -1087,6 +1357,8 @@ export function computeFinancialDashboard(params: {
 
   const categoryExpensesMap = new Map<string, { category_id: number | null; name: string; value: number }>();
   const responsibilityMap = new Map<string, ResponsibleDetailItem>();
+  const paymentMethodMap = new Map<string, PaymentMethodSummaryItem>();
+  const cardMatrixMap = new Map<number, CardResponsibilityMatrixItem>();
   const accountsSummaryMap = new Map<number, AccountSummaryItem>();
 
   accounts.forEach((acc) => {
@@ -1142,10 +1414,19 @@ export function computeFinancialDashboard(params: {
     const { paid: paidPortion, pending: pendingPortion } = getTransactionPaidAndPending(t);
     const parsedSplits = parseSplitsSafe(t.splits);
 
-    // Composite parent rows ONLY contribute their responsibles (splits) in their competence month;
+    // Composite parent rows ONLY contribute their responsibles (splits + cross-allocations) in their competence month;
     // actual cash/card/category/expense accounting is carried by their child payment/installment rows (zero duplication).
     if (isCompositeParent) {
       if (belongsToMonth && t.type === 'despesa' && !isTransfer && !isInvPayment && parsedSplits.length > 0) {
+        const meta = extractCompositePurchaseMeta(t);
+        const metaParts = meta?.payment_parts || [];
+        const metaAllocs =
+          Array.isArray(meta?.allocations) && meta!.allocations!.length > 0
+            ? meta!.allocations!
+            : metaParts.length > 0
+            ? distributeAllocationsMatrixCents(parsedSplits, metaParts)
+            : [];
+
         parsedSplits.forEach((s) => {
           const trimmedName = s.name || 'Outros';
           const key = trimmedName.toLowerCase();
@@ -1157,6 +1438,8 @@ export function computeFinancialDashboard(params: {
             total: 0,
             paid: 0,
             pending: 0,
+            by_account: {},
+            by_payment_method: {},
           };
           cur.total = round2(cur.total + sAmount);
           if (sPaid) {
@@ -1165,6 +1448,50 @@ export function computeFinancialDashboard(params: {
             cur.pending = round2(cur.pending + sAmount);
             pendingReceivablesMonth = round2(pendingReceivablesMonth + sAmount);
           }
+
+          // Cross-allocation breakdown per account/card and payment method for this responsible
+          const personAllocs = metaAllocs.filter(
+            (a) => String(a.responsible_name || '').trim().toLowerCase() === key && Number(a.amount || 0) > 0
+          );
+          for (const alloc of personAllocs) {
+            const matchedPart = metaParts.find((mp) => mp.part_id === alloc.part_id);
+            const accId = alloc.account_id ?? matchedPart?.account_id ?? null;
+            const partAcc = accId != null ? accountMap.get(Number(accId)) : undefined;
+            const methodKey = String(alloc.payment_method || matchedPart?.payment_method || inferDefaultPaymentMethod(partAcc)).toLowerCase();
+            const methodLabel = getPaymentMethodLabel(methodKey);
+            const accKey = accId != null ? String(accId) : `method_${methodKey}`;
+            const accName = partAcc?.name || methodLabel;
+            const accType = partAcc?.type || (methodKey === 'credito' ? 'credito' : 'corrente');
+            const aAmt = round2(Number(alloc.amount || 0));
+
+            if (!cur.by_account) cur.by_account = {};
+            const prevAcc = cur.by_account[accKey] || {
+              account_id: accId,
+              account_name: accName,
+              account_type: accType,
+              total: 0,
+              paid: 0,
+              pending: 0,
+            };
+            prevAcc.total = round2(prevAcc.total + aAmt);
+            if (sPaid) prevAcc.paid = round2(prevAcc.paid + aAmt);
+            else prevAcc.pending = round2(prevAcc.pending + aAmt);
+            cur.by_account[accKey] = prevAcc;
+
+            if (!cur.by_payment_method) cur.by_payment_method = {};
+            const prevMethod = cur.by_payment_method[methodKey] || {
+              method: methodKey,
+              label: methodLabel,
+              total: 0,
+              paid: 0,
+              pending: 0,
+            };
+            prevMethod.total = round2(prevMethod.total + aAmt);
+            if (sPaid) prevMethod.paid = round2(prevMethod.paid + aAmt);
+            else prevMethod.pending = round2(prevMethod.pending + aAmt);
+            cur.by_payment_method[methodKey] = prevMethod;
+          }
+
           responsibilityMap.set(key, cur);
         });
       }
@@ -1289,10 +1616,66 @@ export function computeFinancialDashboard(params: {
               value: amount,
             });
           }
+
+          // Payment method report aggregation (zero duplication: skips composite parents & transfers/invoice payments)
+          const methodKey = String(t.payment_method || inferDefaultPaymentMethod(acc)).toLowerCase();
+          const methodLabel = getPaymentMethodLabel(methodKey);
+          const prevPm = paymentMethodMap.get(methodKey) || {
+            method: methodKey,
+            label: methodLabel,
+            total: 0,
+            paid: 0,
+            pending: 0,
+          };
+          prevPm.total = round2(prevPm.total + amount);
+          prevPm.paid = round2(prevPm.paid + paidPortion);
+          prevPm.pending = round2(prevPm.pending + pendingPortion);
+          paymentMethodMap.set(methodKey, prevPm);
+
+          // Card x Responsible report matrix for credit cards in this competence month
+          if (isCreditCard && acc && accSummary) {
+            const cardEntry = cardMatrixMap.get(Number(acc.id)) || {
+              account_id: Number(acc.id),
+              account_name: acc.name,
+              total: 0,
+              paid: 0,
+              pending: 0,
+              by_responsible: {},
+            };
+            cardEntry.total = round2(cardEntry.total + amount);
+            cardEntry.paid = round2(cardEntry.paid + paidPortion);
+            cardEntry.pending = round2(cardEntry.pending + pendingPortion);
+
+            if (parsedSplits.length > 0) {
+              parsedSplits.forEach((sp) => {
+                const spName = sp.name || 'Outros';
+                const spAmt = round2(Number(sp.amount || 0));
+                const spPaid = isPaid || sp.status === 'pago';
+                const prevPerson = cardEntry.by_responsible[spName] || { total: 0, paid: 0, pending: 0 };
+                prevPerson.total = round2(prevPerson.total + spAmt);
+                if (spPaid) prevPerson.paid = round2(prevPerson.paid + spAmt);
+                else {
+                  prevPerson.pending = round2(prevPerson.pending + spAmt);
+                  if (isCompositeChild) {
+                    accSummary.responsibles[spName] = round2((accSummary.responsibles[spName] || 0) + spAmt);
+                  }
+                }
+                cardEntry.by_responsible[spName] = prevPerson;
+              });
+            }
+            cardMatrixMap.set(Number(acc.id), cardEntry);
+          }
         }
 
         // Splits / Responsibility Summary for the month (skip on composite children; parent already tracks responsibles)
         if (!isCompositeChild && !isTransfer && !isInvPayment && parsedSplits.length > 0) {
+          const methodKey = String(t.payment_method || inferDefaultPaymentMethod(acc)).toLowerCase();
+          const methodLabel = getPaymentMethodLabel(methodKey);
+          const accId = acc ? Number(acc.id) : null;
+          const accKey = accId != null ? String(accId) : `method_${methodKey}`;
+          const accName = acc?.name || methodLabel;
+          const accType = acc?.type || (methodKey === 'credito' ? 'credito' : 'corrente');
+
           parsedSplits.forEach((s) => {
             const trimmedName = s.name || 'Outros';
             const key = trimmedName.toLowerCase();
@@ -1304,6 +1687,8 @@ export function computeFinancialDashboard(params: {
               total: 0,
               paid: 0,
               pending: 0,
+              by_account: {},
+              by_payment_method: {},
             };
             cur.total = round2(cur.total + sAmount);
             if (sPaid) {
@@ -1317,6 +1702,34 @@ export function computeFinancialDashboard(params: {
                 );
               }
             }
+
+            if (!cur.by_account) cur.by_account = {};
+            const prevAcc = cur.by_account[accKey] || {
+              account_id: accId,
+              account_name: accName,
+              account_type: accType,
+              total: 0,
+              paid: 0,
+              pending: 0,
+            };
+            prevAcc.total = round2(prevAcc.total + sAmount);
+            if (sPaid) prevAcc.paid = round2(prevAcc.paid + sAmount);
+            else prevAcc.pending = round2(prevAcc.pending + sAmount);
+            cur.by_account[accKey] = prevAcc;
+
+            if (!cur.by_payment_method) cur.by_payment_method = {};
+            const prevMethod = cur.by_payment_method[methodKey] || {
+              method: methodKey,
+              label: methodLabel,
+              total: 0,
+              paid: 0,
+              pending: 0,
+            };
+            prevMethod.total = round2(prevMethod.total + sAmount);
+            if (sPaid) prevMethod.paid = round2(prevMethod.paid + sAmount);
+            else prevMethod.pending = round2(prevMethod.pending + sAmount);
+            cur.by_payment_method[methodKey] = prevMethod;
+
             responsibilityMap.set(key, cur);
           });
         }
@@ -1353,6 +1766,11 @@ export function computeFinancialDashboard(params: {
     .filter((c) => c.value > 0)
     .sort((a, b) => b.value - a.value);
 
+  const paymentMethodSummary = Array.from(paymentMethodMap.values()).sort((a, b) => b.total - a.total);
+  const cardResponsibilityMatrix = Array.from(cardMatrixMap.values()).sort((a, b) =>
+    a.account_name.localeCompare(b.account_name)
+  );
+
   return {
     total_balance: projectedBalance,
     cash_balance: cashRealizedBalance,
@@ -1374,6 +1792,8 @@ export function computeFinancialDashboard(params: {
     expenses_by_category: expensesByCategory,
     responsibility_summary: responsibilitySummary,
     responsibility_details: responsibilityDetails,
+    payment_method_summary: paymentMethodSummary,
+    card_responsibility_matrix: cardResponsibilityMatrix,
     accounts_summary: Array.from(accountsSummaryMap.values()),
     transactions,
     accounts,

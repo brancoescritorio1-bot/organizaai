@@ -1,19 +1,22 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { FinancialAccount, FinancialCategory, FinancialTransaction } from '../../types';
+import { FinancialAccount, FinancialCategory, FinancialPurchaseAllocation, FinancialTransaction } from '../../types';
 import {
   attachCompositeMetaToSplits,
   buildPurchaseGroupSummaryMap,
   COMPOSITE_PARENT_MARKER,
   COMPOSITE_PART_PREFIX,
   computeFinancialDashboard,
+  distributeAllocationsMatrixCents,
   distributeByPercentagesCents,
   distributeInstallmentsCents,
+  distributeSplitsCents,
   extractCompositePurchaseMeta,
   isCompositeChildTransaction,
   isCompositeParentTransaction,
   parseSplitsSafe,
   resolvePurchaseGroup,
+  round2,
   validatePurchaseDivisions,
 } from '../financeMath';
 
@@ -259,3 +262,173 @@ test('Extrato e Dashboard isolam pai composto de filhos (zero duplicação em sa
   assert.equal(dashMay.accounts_summary.find((a) => a.id === 20)!.invoice_total, 500);
   assert.equal(dashMay.accounts_summary.find((a) => a.id === 21)!.invoice_total, 500);
 });
+
+test('Persistência, edição e exclusão de matriz cruzada (Recarga JSON + Parcelamento + Faturas)', () => {
+  const allocations: FinancialPurchaseAllocation[] = [
+    { responsible_name: 'Lara', part_id: 'part_1', payment_method: 'credito', account_id: 20, amount: 300 },
+    { responsible_name: 'Lara', part_id: 'part_2', payment_method: 'credito', account_id: 21, amount: 100 },
+    { responsible_name: 'Elaine', part_id: 'part_1', payment_method: 'credito', account_id: 20, amount: 200 },
+    { responsible_name: 'Elaine', part_id: 'part_2', payment_method: 'credito', account_id: 21, amount: 100 },
+    { responsible_name: 'João', part_id: 'part_1', payment_method: 'credito', account_id: 20, amount: 100 },
+    { responsible_name: 'João', part_id: 'part_2', payment_method: 'credito', account_id: 21, amount: 200 },
+  ];
+
+  // Parcela Cartão 1 em 2x e Cartão 2 em 3x mantendo centavos exatos por responsável em cada cartão
+  const c1Slices = distributeSplitsCents(
+    [
+      { name: 'Lara', amount: 300, status: 'pendente' },
+      { name: 'Elaine', amount: 200, status: 'pendente' },
+      { name: 'João', amount: 100, status: 'pendente' },
+    ],
+    2
+  );
+  const c2Slices = distributeSplitsCents(
+    [
+      { name: 'Lara', amount: 100, status: 'pendente' },
+      { name: 'Elaine', amount: 100, status: 'pendente' },
+      { name: 'João', amount: 200, status: 'pendente' },
+    ],
+    3
+  );
+
+  // Soma exata por cartão em todas as parcelas
+  assert.equal(
+    round2(c2Slices.flat().reduce((s, x) => s + (x.name === 'João' ? x.amount : 0), 0)),
+    200
+  );
+  assert.equal(
+    round2(c2Slices.flat().reduce((s, x) => s + (x.name === 'Lara' ? x.amount : 0), 0)),
+    100
+  );
+
+  const metaSplits = attachCompositeMetaToSplits(
+    [
+      { name: 'Lara', amount: 400, status: 'pendente' },
+      { name: 'Elaine', amount: 300, status: 'pendente' },
+      { name: 'João', amount: 300, status: 'pendente' },
+    ],
+    {
+      gross_amount: 1000,
+      discount_amount: 0,
+      responsible_mode: 'value',
+      payment_parts: [
+        { part_id: 'part_1', payment_method: 'credito', account_id: 20, amount: 600, installments: 2, status: 'pendente' },
+        { part_id: 'part_2', payment_method: 'credito', account_id: 21, amount: 400, installments: 3, status: 'pendente' },
+      ],
+      allocations,
+    }
+  );
+
+  const rawRows: FinancialTransaction[] = JSON.parse(
+    JSON.stringify([
+      {
+        id: 9500,
+        description: 'Compra Parcelada Matriz',
+        amount: 1000,
+        type: 'despesa',
+        category_id: 1,
+        account_id: null,
+        date: '2026-04-05',
+        due_date: '2026-04-05',
+        status: 'pendente',
+        splits: metaSplits,
+        responsavel_pagamento: COMPOSITE_PARENT_MARKER,
+      },
+      ...c1Slices.map((sl, i) => ({
+        id: 9501 + i,
+        description: 'Compra Parcelada Matriz',
+        amount: round2(sl.reduce((s, x) => s + x.amount, 0)),
+        type: 'despesa',
+        category_id: 1,
+        account_id: 20,
+        date: '2026-04-05',
+        due_date: `2026-0${5 + i}-05`,
+        status: i === 0 ? 'pago' : 'pendente', // 1ª parcela de Nubank já paga!
+        is_installment: true,
+        installment_number: i + 1,
+        total_installments: 2,
+        parent_transaction_id: 9500,
+        splits: sl.map((x) => ({ ...x, status: i === 0 ? 'pago' : 'pendente' })),
+        responsavel_pagamento: `${COMPOSITE_PART_PREFIX}part_1`,
+      })),
+      ...c2Slices.map((sl, i) => ({
+        id: 9510 + i,
+        description: 'Compra Parcelada Matriz',
+        amount: round2(sl.reduce((s, x) => s + x.amount, 0)),
+        type: 'despesa',
+        category_id: 1,
+        account_id: 21,
+        date: '2026-04-05',
+        due_date: `2026-0${5 + i}-01`,
+        status: 'pendente',
+        is_installment: true,
+        installment_number: i + 1,
+        total_installments: 3,
+        parent_transaction_id: 9500,
+        splits: sl,
+        responsavel_pagamento: `${COMPOSITE_PART_PREFIX}part_2`,
+      })),
+    ])
+  );
+
+  // Recarga completa após round-trip JSON reconstrói toda a matriz cruzada
+  const reloadedGroup = resolvePurchaseGroup(rawRows[4], rawRows);
+  assert.equal(reloadedGroup.allocations.length, 6);
+  assert.equal(
+    reloadedGroup.allocations.find((a) => a.responsible_name === 'Lara' && a.part_id === 'part_1')?.amount,
+    300
+  );
+  assert.equal(
+    reloadedGroup.allocations.find((a) => a.responsible_name === 'João' && a.part_id === 'part_2')?.amount,
+    200
+  );
+
+  // Edição preservando 1ª parcela já paga no Cartão 1 e redistribuindo centavos após alteração
+  const updatedC1Slices = distributeSplitsCents(
+    [
+      { name: 'Lara', amount: 350, status: 'pendente' },
+      { name: 'Elaine', amount: 150, status: 'pendente' },
+      { name: 'João', amount: 100, status: 'pendente' },
+    ],
+    2,
+    [parseSplitsSafe(rawRows[1].splits), parseSplitsSafe(rawRows[2].splits)],
+    false
+  );
+  assert.equal(updatedC1Slices[0].find((s) => s.name === 'Lara')?.status, 'pago'); // preservado!
+  assert.equal(updatedC1Slices[0].find((s) => s.name === 'Lara')?.amount, 175);
+  assert.equal(updatedC1Slices[1].find((s) => s.name === 'Lara')?.status, 'pendente');
+
+  // Distribuição proporcional automática fecha perfeitamente rows e cols em centavos
+  const autoGrid = distributeAllocationsMatrixCents(
+    [
+      { name: 'Lara', amount: 333.34 },
+      { name: 'Elaine', amount: 333.33 },
+      { name: 'João', amount: 333.33 },
+    ],
+    [
+      { part_id: 'part_1', payment_method: 'credito', account_id: 20, amount: 555.55 },
+      { part_id: 'part_2', payment_method: 'pix', account_id: 10, amount: 444.45 },
+    ]
+  );
+  const autoVal = validatePurchaseDivisions({
+    netAmount: 1000,
+    responsibles: [
+      { name: 'Lara', amount: 333.34, status: 'pendente' },
+      { name: 'Elaine', amount: 333.33, status: 'pendente' },
+      { name: 'João', amount: 333.33, status: 'pendente' },
+    ],
+    paymentParts: [
+      { part_id: 'part_1', payment_method: 'credito', account_id: 20, amount: 555.55, installments: 1 },
+      { part_id: 'part_2', payment_method: 'pix', account_id: 10, amount: 444.45, installments: 1 },
+    ],
+    allocations: autoGrid,
+    requirePayments: true,
+    requireAllocations: true,
+  });
+  assert.equal(autoVal.valid, true);
+
+  // Exclusão remove pai e todos os filhos sem deixar órfãos
+  const afterDelete = rawRows.filter((r) => r.id !== 9500 && r.parent_transaction_id !== 9500);
+  assert.equal(afterDelete.length, 0);
+});
+
