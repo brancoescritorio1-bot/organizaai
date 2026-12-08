@@ -1,8 +1,10 @@
 import {
   FinancialAccount,
   FinancialCategory,
+  FinancialPaymentPart,
   FinancialTransaction,
   FinancialTransactionSplit,
+  PaymentMethodType,
 } from '../types';
 
 export function round2(val: number): number {
@@ -246,7 +248,26 @@ export function isTransactionBeforeCompetence(
   return comp.year < targetYear || (comp.year === targetYear && comp.month < targetMonth);
 }
 
-export function parseSplitsSafe(rawSplits: unknown): FinancialTransactionSplit[] {
+export const COMPOSITE_PARENT_MARKER = '__COMPOSITE_PURCHASE__';
+export const COMPOSITE_PART_PREFIX = '__COMPOSITE_PART__:';
+
+export interface CompositePurchaseMeta {
+  __meta: true;
+  kind: 'composite_purchase';
+  gross_amount?: number;
+  discount_amount?: number;
+  responsible_mode?: 'value' | 'percent';
+  payment_parts?: Array<{
+    part_id: string;
+    payment_method: string;
+    account_id: number | null;
+    amount: number;
+    installments: number;
+    status?: 'pago' | 'pendente';
+  }>;
+}
+
+function parseRawSplitsArray(rawSplits: unknown): any[] {
   let parsed: unknown = rawSplits;
   if (typeof parsed === 'string') {
     try {
@@ -255,15 +276,282 @@ export function parseSplitsSafe(rawSplits: unknown): FinancialTransactionSplit[]
       return [];
     }
   }
-  if (!Array.isArray(parsed)) return [];
-  return parsed
-    .filter((item): item is Record<string, any> => Boolean(item && typeof item === 'object'))
+  return Array.isArray(parsed) ? parsed : [];
+}
+
+export function extractCompositePurchaseMeta(
+  tx: Pick<FinancialTransaction, 'splits' | 'gross_amount' | 'discount_amount' | 'payment_parts' | 'is_composite_parent' | 'responsavel_pagamento'>
+): CompositePurchaseMeta | null {
+  const arr = parseRawSplitsArray(tx.splits);
+  const metaEntry = arr.find(
+    (item) => item && typeof item === 'object' && item.__meta === true && item.kind === 'composite_purchase'
+  );
+  if (metaEntry) {
+    return metaEntry as CompositePurchaseMeta;
+  }
+  if (
+    tx.is_composite_parent ||
+    tx.responsavel_pagamento === COMPOSITE_PARENT_MARKER ||
+    (Array.isArray(tx.payment_parts) && tx.payment_parts.length > 1)
+  ) {
+    return {
+      __meta: true,
+      kind: 'composite_purchase',
+      gross_amount: tx.gross_amount != null ? round2(Number(tx.gross_amount)) : undefined,
+      discount_amount: tx.discount_amount != null ? round2(Number(tx.discount_amount)) : undefined,
+      payment_parts: Array.isArray(tx.payment_parts)
+        ? tx.payment_parts.map((p, i) => ({
+            part_id: p.part_id || `part_${i + 1}`,
+            payment_method: String(p.payment_method || 'outro'),
+            account_id: p.account_id != null ? Number(p.account_id) : null,
+            amount: round2(Number(p.amount || 0)),
+            installments: Math.max(1, Math.floor(Number(p.installments || 1))),
+            status: p.status === 'pago' ? 'pago' : 'pendente',
+          }))
+        : [],
+    };
+  }
+  return null;
+}
+
+export function attachCompositeMetaToSplits(
+  responsibles: FinancialTransactionSplit[],
+  meta: Omit<CompositePurchaseMeta, '__meta' | 'kind'>
+): any[] {
+  const cleanResps = parseSplitsSafe(responsibles).map((s) => ({
+    name: s.name,
+    amount: round2(Number(s.amount || 0)),
+    ...(s.percentage != null ? { percentage: Number(s.percentage) } : {}),
+    ...(s.allocation_mode ? { allocation_mode: s.allocation_mode } : {}),
+    status: s.status === 'pago' ? 'pago' : 'pendente',
+  }));
+  return [
+    ...cleanResps,
+    {
+      __meta: true,
+      kind: 'composite_purchase',
+      ...meta,
+    },
+  ];
+}
+
+export function isCompositeParentTransaction(
+  tx?: Pick<FinancialTransaction, 'is_composite_parent' | 'responsavel_pagamento' | 'splits'> | null
+): boolean {
+  if (!tx) return false;
+  if (tx.is_composite_parent === true) return true;
+  if (tx.responsavel_pagamento === COMPOSITE_PARENT_MARKER) return true;
+  const arr = parseRawSplitsArray(tx.splits);
+  return arr.some((item) => item && typeof item === 'object' && item.__meta === true && item.kind === 'composite_purchase');
+}
+
+export function isCompositeChildTransaction(
+  tx?: Pick<FinancialTransaction, 'payment_part_id' | 'responsavel_pagamento'> | null
+): boolean {
+  if (!tx) return false;
+  if (tx.payment_part_id) return true;
+  return String(tx.responsavel_pagamento || '').startsWith(COMPOSITE_PART_PREFIX);
+}
+
+export function getCompositePartKey(
+  tx?: Pick<FinancialTransaction, 'payment_part_id' | 'responsavel_pagamento'> | null
+): string {
+  if (!tx) return '';
+  if (tx.payment_part_id) return String(tx.payment_part_id);
+  const raw = String(tx.responsavel_pagamento || '');
+  if (raw.startsWith(COMPOSITE_PART_PREFIX)) {
+    return raw.slice(COMPOSITE_PART_PREFIX.length);
+  }
+  return '';
+}
+
+export function getPaymentMethodLabel(method?: string | null): string {
+  switch (String(method || '').toLowerCase()) {
+    case 'pix':
+      return 'PIX';
+    case 'dinheiro':
+      return 'Dinheiro';
+    case 'debito':
+      return 'Débito / Conta';
+    case 'credito':
+      return 'Cartão de Crédito';
+    case 'boleto':
+      return 'Boleto';
+    case 'transferencia':
+      return 'Transferência';
+    default:
+      return method ? String(method) : 'Conta';
+  }
+}
+
+export function inferDefaultPaymentMethod(
+  account?: Pick<FinancialAccount, 'type'> | null
+): PaymentMethodType {
+  if (!account) return 'pix';
+  if (account.type === 'credito') return 'credito';
+  if (account.type === 'dinheiro') return 'dinheiro';
+  return 'pix';
+}
+
+export function parseSplitsSafe(rawSplits: unknown): FinancialTransactionSplit[] {
+  const arr = parseRawSplitsArray(rawSplits);
+  return arr
+    .filter((item): item is Record<string, any> => Boolean(item && typeof item === 'object' && !item.__meta))
     .map((s) => ({
       name: String(s.name || '').trim(),
       amount: round2(Number(s.amount || 0)),
+      ...(s.percentage != null && Number.isFinite(Number(s.percentage))
+        ? { percentage: Number(s.percentage) }
+        : {}),
+      ...(s.allocation_mode === 'percent' || s.allocation_mode === 'value'
+        ? { allocation_mode: s.allocation_mode }
+        : {}),
       status: s.status === 'pago' ? ('pago' as const) : ('pendente' as const),
     }))
     .filter((s) => s.name.length > 0);
+}
+
+/**
+ * Distributes totalAmount across percentage items using largest-remainder cents allocation.
+ * When percentages sum to ~100%, guarantees exact cent equality with totalAmount.
+ */
+export function distributeByPercentagesCents(
+  totalAmount: number,
+  percentages: number[]
+): number[] {
+  const totalCents = Math.round(Math.max(0, Number(totalAmount || 0)) * 100);
+  if (percentages.length === 0) return [];
+  const pctSum = percentages.reduce((s, p) => s + Math.max(0, Number(p) || 0), 0);
+  const rawCents = percentages.map((p) => (totalCents * Math.max(0, Number(p) || 0)) / 100);
+  const floors = rawCents.map((c) => Math.floor(c));
+
+  if (Math.abs(pctSum - 100) <= 0.05) {
+    let remaining = totalCents - floors.reduce((a, b) => a + b, 0);
+    const ranked = rawCents
+      .map((val, idx) => ({ idx, frac: val - floors[idx] }))
+      .sort((a, b) => b.frac - a.frac);
+    for (let i = 0; i < ranked.length && remaining > 0; i++) {
+      floors[ranked[i].idx] += 1;
+      remaining -= 1;
+    }
+    while (remaining < 0) {
+      for (let i = ranked.length - 1; i >= 0 && remaining < 0; i--) {
+        if (floors[ranked[i].idx] > 0) {
+          floors[ranked[i].idx] -= 1;
+          remaining += 1;
+        }
+      }
+    }
+    return floors.map((c) => Number((c / 100).toFixed(2)));
+  }
+
+  return rawCents.map((c) => Number((Math.round(c) / 100).toFixed(2)));
+}
+
+export interface PurchaseDivisionValidationResult {
+  valid: boolean;
+  error?: string;
+  netAmount: number;
+  responsiblesSum: number;
+  responsiblesRemaining: number;
+  paymentsSum: number;
+  paymentsRemaining: number;
+}
+
+export function validatePurchaseDivisions(params: {
+  netAmount: number;
+  responsibles?: FinancialTransactionSplit[];
+  paymentParts?: FinancialPaymentPart[];
+  requirePayments?: boolean;
+}): PurchaseDivisionValidationResult {
+  const netAmount = round2(Number(params.netAmount || 0));
+  const netCents = Math.round(netAmount * 100);
+  const responsibles = Array.isArray(params.responsibles) ? params.responsibles : [];
+  const paymentParts = Array.isArray(params.paymentParts) ? params.paymentParts : [];
+
+  const respCents = responsibles.reduce((s, r) => s + Math.round((Number(r.amount) || 0) * 100), 0);
+  const payCents = paymentParts.reduce((s, p) => s + Math.round((Number(p.amount) || 0) * 100), 0);
+
+  const responsiblesSum = Number((respCents / 100).toFixed(2));
+  const responsiblesRemaining = Number(((netCents - respCents) / 100).toFixed(2));
+  const paymentsSum = Number((payCents / 100).toFixed(2));
+  const paymentsRemaining = Number(((netCents - payCents) / 100).toFixed(2));
+
+  const fail = (error: string): PurchaseDivisionValidationResult => ({
+    valid: false,
+    error,
+    netAmount,
+    responsiblesSum,
+    responsiblesRemaining,
+    paymentsSum,
+    paymentsRemaining,
+  });
+
+  if (!Number.isFinite(netAmount) || netCents <= 0) {
+    return fail('O valor líquido da compra deve ser maior que zero.');
+  }
+
+  for (const r of responsibles) {
+    const rName = String(r.name || '').trim();
+    const rAmt = Number(r.amount);
+    const rPct = r.percentage != null ? Number(r.percentage) : null;
+    if (!rName) {
+      return fail('Selecione ou informe o nome de todos os responsáveis adicionados.');
+    }
+    if (!Number.isFinite(rAmt) || rAmt < 0) {
+      return fail(`Valor inválido para o responsável "${rName}": não são permitidos valores negativos.`);
+    }
+    if (rPct !== null && (!Number.isFinite(rPct) || rPct < 0 || rPct > 100)) {
+      return fail(`Percentual inválido para o responsável "${rName}".`);
+    }
+    if (Math.round(rAmt * 100) === 0) {
+      return fail(`O valor atribuído a "${rName}" deve ser maior que zero.`);
+    }
+    if (Math.round(rAmt * 100) > netCents) {
+      return fail(`O valor de "${rName}" (R$ ${rAmt.toFixed(2)}) excede o total da compra (R$ ${netAmount.toFixed(2)}).`);
+    }
+  }
+
+  if (responsibles.length > 0 && respCents !== netCents) {
+    return fail(
+      `A soma dos responsáveis (R$ ${responsiblesSum.toFixed(2)}) deve ser igual ao valor total da compra (R$ ${netAmount.toFixed(2)}).`
+    );
+  }
+
+  for (const p of paymentParts) {
+    const pAmt = Number(p.amount);
+    const inst = Number(p.installments || 1);
+    if (p.account_id == null || p.account_id === ('' as any)) {
+      return fail('Selecione a conta ou cartão para todas as formas de pagamento.');
+    }
+    if (!Number.isFinite(pAmt) || pAmt < 0) {
+      return fail('Não são permitidos valores negativos nas formas de pagamento.');
+    }
+    if (Math.round(pAmt * 100) === 0) {
+      return fail('Todas as formas de pagamento devem ter valor maior que zero.');
+    }
+    if (Math.round(pAmt * 100) > netCents) {
+      return fail(`Uma forma de pagamento (R$ ${pAmt.toFixed(2)}) excede o total da compra (R$ ${netAmount.toFixed(2)}).`);
+    }
+    if (!Number.isFinite(inst) || inst < 1) {
+      return fail('O número de parcelas deve ser no mínimo 1.');
+    }
+  }
+
+  if ((params.requirePayments || paymentParts.length > 0) && payCents !== netCents) {
+    return fail(
+      `A soma das formas de pagamento (R$ ${paymentsSum.toFixed(2)}) deve ser igual ao valor total da compra (R$ ${netAmount.toFixed(2)}).`
+    );
+  }
+
+  return {
+    valid: true,
+    netAmount,
+    responsiblesSum,
+    responsiblesRemaining,
+    paymentsSum,
+    paymentsRemaining,
+  };
 }
 
 export function getTransactionPaidAndPending(
@@ -353,17 +641,27 @@ export function distributeSplitsCents(
 
 export type ConsolidatedPurchaseStatus = 'pendente' | 'parcial' | 'quitada';
 
+export interface ResolvedPaymentPart extends FinancialPaymentPart {
+  part_id: string;
+  children: FinancialTransaction[];
+  paidCount: number;
+  pendingCount: number;
+}
+
 export interface ResolvedPurchaseGroup {
   parentId: number;
   anchor: FinancialTransaction;
   siblings: FinancialTransaction[];
   isInstallmentPurchase: boolean;
+  isCompositePurchase: boolean;
   totalAmount: number;
   grossAmount: number;
   discountAmount: number;
   purchaseDate: string;
   totalInstallments: number;
   splits: FinancialTransactionSplit[];
+  responsibleMode: 'value' | 'percent';
+  paymentParts: ResolvedPaymentPart[];
   paidCount: number;
   pendingCount: number;
   paidAmount: number;
@@ -372,31 +670,169 @@ export interface ResolvedPurchaseGroup {
 }
 
 /**
- * Reconstructs the original purchase record from ANY installment (or single transaction).
+ * Reconstructs the original purchase record from ANY installment, payment child, or parent transaction.
  * Guarantees that editing always opens the true original purchase total, purchase date,
- * installment count, and total splits instead of a single installment slice.
+ * all responsibles, all payment methods/cards, and installment counts instead of a partial slice.
  */
 export function resolvePurchaseGroup(
   tx: FinancialTransaction,
   allTransactions: FinancialTransaction[]
 ): ResolvedPurchaseGroup {
+  const compositeParentFlag = isCompositeParentTransaction(tx);
+  const compositeChildFlag = isCompositeChildTransaction(tx);
+
+  if (compositeParentFlag || compositeChildFlag) {
+    const parentId = compositeParentFlag ? Number(tx.id) : Number(tx.parent_transaction_id || tx.id);
+    const parentTx = allTransactions.find((s) => Number(s.id) === parentId) || tx;
+    const rawChildren = allTransactions
+      .filter((s) => Number(s.parent_transaction_id) === parentId && Number(s.id) !== parentId)
+      .sort((a, b) => {
+        const keyCmp = getCompositePartKey(a).localeCompare(getCompositePartKey(b));
+        if (keyCmp !== 0) return keyCmp;
+        const instCmp = Number(a.installment_number || 1) - Number(b.installment_number || 1);
+        if (instCmp !== 0) return instCmp;
+        return Number(a.id) - Number(b.id);
+      });
+
+    const meta = extractCompositePurchaseMeta(parentTx);
+    const safeChildren = rawChildren.length > 0 ? rawChildren : [tx];
+    const totalAmount = rawChildren.length > 0
+      ? round2(rawChildren.reduce((sum, s) => sum + Number(s.amount || 0), 0))
+      : round2(Number(parentTx.amount || 0));
+    const discountAmount = round2(
+      Number(parentTx.discount_amount ?? meta?.discount_amount ?? 0)
+    );
+    const grossAmount =
+      parentTx.gross_amount != null && Number(parentTx.gross_amount) > 0
+        ? round2(Number(parentTx.gross_amount))
+        : meta?.gross_amount != null && Number(meta.gross_amount) > 0
+        ? round2(Number(meta.gross_amount))
+        : round2(totalAmount + discountAmount);
+
+    const splits = parseSplitsSafe(parentTx.splits);
+
+    // Group children by part key
+    const childrenByPart = new Map<string, FinancialTransaction[]>();
+    rawChildren.forEach((ch) => {
+      const key = getCompositePartKey(ch) || `acc_${ch.account_id ?? 'none'}`;
+      const list = childrenByPart.get(key) || [];
+      list.push(ch);
+      childrenByPart.set(key, list);
+    });
+
+    const metaParts = meta?.payment_parts || [];
+    const seenKeys = new Set<string>();
+    const paymentParts: ResolvedPaymentPart[] = [];
+
+    metaParts.forEach((mp, idx) => {
+      const partKey = mp.part_id || `part_${idx + 1}`;
+      seenKeys.add(partKey);
+      const partChildren = childrenByPart.get(partKey) || [];
+      const partAmt = partChildren.length > 0
+        ? round2(partChildren.reduce((s, c) => s + Number(c.amount || 0), 0))
+        : round2(Number(mp.amount || 0));
+      const paidCnt = partChildren.filter((c) => c.status === 'pago').length;
+      const pendCnt = partChildren.length - paidCnt;
+      const instCount = partChildren.length > 0
+        ? Math.max(partChildren.length, Number(partChildren[0]?.total_installments || partChildren.length))
+        : Math.max(1, Number(mp.installments || 1));
+
+      paymentParts.push({
+        part_id: partKey,
+        payment_method: mp.payment_method || partChildren[0]?.payment_method || 'outro',
+        account_id: partChildren[0]?.account_id ?? mp.account_id ?? null,
+        amount: partAmt,
+        installments: instCount,
+        status: partChildren.length > 0 ? (pendCnt === 0 ? 'pago' : 'pendente') : (mp.status || 'pendente'),
+        children: partChildren,
+        paidCount: paidCnt,
+        pendingCount: pendCnt,
+      });
+    });
+
+    childrenByPart.forEach((partChildren, key) => {
+      if (seenKeys.has(key)) return;
+      const paidCnt = partChildren.filter((c) => c.status === 'pago').length;
+      const pendCnt = partChildren.length - paidCnt;
+      paymentParts.push({
+        part_id: key,
+        payment_method: partChildren[0]?.payment_method || 'outro',
+        account_id: partChildren[0]?.account_id ?? null,
+        amount: round2(partChildren.reduce((s, c) => s + Number(c.amount || 0), 0)),
+        installments: Math.max(partChildren.length, Number(partChildren[0]?.total_installments || partChildren.length)),
+        status: pendCnt === 0 ? 'pago' : 'pendente',
+        children: partChildren,
+        paidCount: paidCnt,
+        pendingCount: pendCnt,
+      });
+    });
+
+    const paidCount = safeChildren.filter((s) => s.status === 'pago').length;
+    const pendingCount = safeChildren.length - paidCount;
+    const paidAmount = round2(
+      safeChildren.reduce((sum, s) => sum + (s.status === 'pago' ? Number(s.amount || 0) : 0), 0)
+    );
+    const pendingAmount = round2(Math.max(0, totalAmount - paidAmount));
+    const consolidatedStatus: ConsolidatedPurchaseStatus =
+      pendingCount === 0 && safeChildren.length > 0 ? 'quitada' : paidCount > 0 || paidAmount > 0 ? 'parcial' : 'pendente';
+
+    const maxInstallments = paymentParts.reduce((mx, p) => Math.max(mx, Number(p.installments || 1)), 1);
+
+    return {
+      parentId,
+      anchor: parentTx,
+      siblings: rawChildren.length > 0 ? rawChildren : [parentTx],
+      isInstallmentPurchase: maxInstallments > 1,
+      isCompositePurchase: true,
+      totalAmount,
+      grossAmount,
+      discountAmount,
+      purchaseDate: normalizeDateStr(parentTx.date || safeChildren[0]?.date),
+      totalInstallments: maxInstallments,
+      splits,
+      responsibleMode: meta?.responsible_mode || (splits.some((s) => s.allocation_mode === 'percent') ? 'percent' : 'value'),
+      paymentParts,
+      paidCount,
+      pendingCount,
+      paidAmount,
+      pendingAmount,
+      consolidatedStatus,
+    };
+  }
+
   const isInst = Boolean(tx.is_installment && Number(tx.total_installments || 1) > 1);
   if (!isInst) {
     const { amount: amt, paid, pending, isPartiallyPaid } = getTransactionPaidAndPending(tx);
     const discount = round2(Number(tx.discount_amount || 0));
     const gross = tx.gross_amount != null ? round2(Number(tx.gross_amount)) : round2(amt + discount);
     const isPaid = tx.status === 'pago';
+    const splits = parseSplitsSafe(tx.splits);
     return {
       parentId: tx.id,
       anchor: tx,
       siblings: [tx],
       isInstallmentPurchase: false,
+      isCompositePurchase: false,
       totalAmount: amt,
       grossAmount: gross,
       discountAmount: discount,
       purchaseDate: normalizeDateStr(tx.date),
       totalInstallments: 1,
-      splits: parseSplitsSafe(tx.splits),
+      splits,
+      responsibleMode: splits.some((s) => s.allocation_mode === 'percent') ? 'percent' : 'value',
+      paymentParts: [
+        {
+          part_id: 'part_1',
+          payment_method: tx.payment_method || 'outro',
+          account_id: tx.account_id ?? null,
+          amount: amt,
+          installments: 1,
+          status: isPaid ? 'pago' : 'pendente',
+          children: [tx],
+          paidCount: isPaid ? 1 : 0,
+          pendingCount: isPaid ? 0 : 1,
+        },
+      ],
       paidCount: isPaid ? 1 : 0,
       pendingCount: isPaid ? 0 : 1,
       paidAmount: paid,
@@ -475,12 +911,27 @@ export function resolvePurchaseGroup(
     anchor,
     siblings: safeSiblings,
     isInstallmentPurchase: true,
+    isCompositePurchase: false,
     totalAmount,
     grossAmount,
     discountAmount,
     purchaseDate: normalizeDateStr(anchor.date),
     totalInstallments,
     splits,
+    responsibleMode: 'value',
+    paymentParts: [
+      {
+        part_id: 'part_1',
+        payment_method: anchor.payment_method || 'credito',
+        account_id: anchor.account_id ?? null,
+        amount: totalAmount,
+        installments: totalInstallments,
+        status: pendingCount === 0 ? 'pago' : 'pendente',
+        children: safeSiblings,
+        paidCount,
+        pendingCount,
+      },
+    ],
     paidCount,
     pendingCount,
     paidAmount,
@@ -499,6 +950,7 @@ export function buildPurchaseGroupSummaryMap(
   for (const tx of transactions) {
     if (map.has(Number(tx.id))) continue;
     const group = resolvePurchaseGroup(tx, transactions);
+    map.set(Number(group.parentId), group);
     for (const sib of group.siblings) {
       map.set(Number(sib.id), group);
     }
@@ -671,6 +1123,8 @@ export function computeFinancialDashboard(params: {
 
   transactions.forEach((t) => {
     if (!t.date) return;
+    const isCompositeParent = isCompositeParentTransaction(t);
+    const isCompositeChild = isCompositeChildTransaction(t);
     const amount = round2(Number(t.amount || 0));
     const acc = t.account_id != null ? accountMap.get(Number(t.account_id)) : undefined;
     const isCreditCard = acc?.type === 'credito';
@@ -687,6 +1141,35 @@ export function computeFinancialDashboard(params: {
 
     const { paid: paidPortion, pending: pendingPortion } = getTransactionPaidAndPending(t);
     const parsedSplits = parseSplitsSafe(t.splits);
+
+    // Composite parent rows ONLY contribute their responsibles (splits) in their competence month;
+    // actual cash/card/category/expense accounting is carried by their child payment/installment rows (zero duplication).
+    if (isCompositeParent) {
+      if (belongsToMonth && t.type === 'despesa' && !isTransfer && !isInvPayment && parsedSplits.length > 0) {
+        parsedSplits.forEach((s) => {
+          const trimmedName = s.name || 'Outros';
+          const key = trimmedName.toLowerCase();
+          const sAmount = round2(Number(s.amount || 0));
+          const sPaid = s.status === 'pago';
+
+          const cur = responsibilityMap.get(key) || {
+            name: trimmedName,
+            total: 0,
+            paid: 0,
+            pending: 0,
+          };
+          cur.total = round2(cur.total + sAmount);
+          if (sPaid) {
+            cur.paid = round2(cur.paid + sAmount);
+          } else {
+            cur.pending = round2(cur.pending + sAmount);
+            pendingReceivablesMonth = round2(pendingReceivablesMonth + sAmount);
+          }
+          responsibilityMap.set(key, cur);
+        });
+      }
+      return;
+    }
 
     const accSummary = t.account_id != null ? accountsSummaryMap.get(Number(t.account_id)) : undefined;
 
@@ -808,8 +1291,8 @@ export function computeFinancialDashboard(params: {
           }
         }
 
-        // Splits / Responsibility Summary for the month
-        if (!isTransfer && !isInvPayment && parsedSplits.length > 0) {
+        // Splits / Responsibility Summary for the month (skip on composite children; parent already tracks responsibles)
+        if (!isCompositeChild && !isTransfer && !isInvPayment && parsedSplits.length > 0) {
           parsedSplits.forEach((s) => {
             const trimmedName = s.name || 'Outros';
             const key = trimmedName.toLowerCase();

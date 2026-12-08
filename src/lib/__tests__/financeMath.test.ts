@@ -7,21 +7,30 @@ import {
 } from '../../types';
 import {
   addMonthsPreservingDay,
+  attachCompositeMetaToSplits,
   buildPurchaseGroupSummaryMap,
   calculateCreditCardInvoiceDates,
+  COMPOSITE_PARENT_MARKER,
+  COMPOSITE_PART_PREFIX,
   computeFinancialDashboard,
+  distributeByPercentagesCents,
   distributeInstallmentsCents,
   distributeSplitsCents,
   doesTransactionBelongToCompetence,
+  extractCompositePurchaseMeta,
   getAccountCreditLimit,
   getCreditCardInvoiceWindow,
   getTransactionCompetence,
   getTransactionPaidAndPending,
   isCardDueOnPurchaseDate,
+  isCompositeChildTransaction,
+  isCompositeParentTransaction,
   isInvoicePaymentTransaction,
   isTransferTransaction,
+  parseSplitsSafe,
   resolvePurchaseGroup,
   round2,
+  validatePurchaseDivisions,
 } from '../financeMath';
 
 const categories: FinancialCategory[] = [
@@ -873,3 +882,346 @@ test('Cenário 15: Cartão de crédito configurado para vencer na data da compra
   assert.equal(accSum.credit_used, 680); // 180 + 250 + 250
   assert.equal(accSum.credit_available, 1320);
 });
+
+// Helper to materialize a composite purchase (parent + child payment/installment rows)
+function buildCompositePurchaseFixture(params: {
+  parentId: number;
+  description: string;
+  netAmount: number;
+  purchaseDate: string;
+  categoryId: number;
+  accounts: FinancialAccount[];
+  responsibles: Array<{ name: string; amount: number; percentage?: number; allocation_mode?: 'value' | 'percent'; status?: 'pago' | 'pendente' }>;
+  responsibleMode?: 'value' | 'percent';
+  parts: Array<{
+    part_id: string;
+    payment_method: 'pix' | 'dinheiro' | 'debito' | 'credito' | 'boleto';
+    account_id: number;
+    amount: number;
+    installments: number;
+    status?: 'pago' | 'pendente';
+  }>;
+}): FinancialTransaction[] {
+  const accMap = new Map(params.accounts.map((a) => [a.id, a]));
+  const parentSplits = attachCompositeMetaToSplits(
+    params.responsibles.map((r) => ({
+      name: r.name,
+      amount: r.amount,
+      ...(r.percentage != null ? { percentage: r.percentage } : {}),
+      ...(r.allocation_mode ? { allocation_mode: r.allocation_mode } : {}),
+      status: r.status || 'pendente',
+    })),
+    {
+      gross_amount: params.netAmount,
+      discount_amount: 0,
+      responsible_mode: params.responsibleMode || 'value',
+      payment_parts: params.parts,
+    }
+  );
+
+  const allPartsPaid = params.parts.every((p) => p.status === 'pago');
+  const parent: FinancialTransaction = {
+    id: params.parentId,
+    description: params.description,
+    amount: params.netAmount,
+    gross_amount: params.netAmount,
+    discount_amount: 0,
+    type: 'despesa',
+    category_id: params.categoryId,
+    account_id: null,
+    date: params.purchaseDate,
+    due_date: params.purchaseDate,
+    status: allPartsPaid ? 'pago' : 'pendente',
+    is_installment: false,
+    installment_number: 1,
+    total_installments: 1,
+    parent_transaction_id: null,
+    splits: parentSplits as any,
+    responsavel_pagamento: COMPOSITE_PARENT_MARKER,
+    is_composite_parent: true,
+    payment_method: 'multi',
+    purchase_group_id: `COMP-${params.parentId}`,
+  };
+
+  let nextId = params.parentId + 1;
+  const children: FinancialTransaction[] = [];
+  for (const part of params.parts) {
+    const acc = accMap.get(part.account_id);
+    const instCount = Math.max(1, part.installments);
+    const amounts = distributeInstallmentsCents(part.amount, instCount);
+    const dueOnPurchase = isCardDueOnPurchaseDate(acc);
+    const isCard = acc?.type === 'credito' && !dueOnPurchase && acc.closing_day && acc.due_day;
+    const childStatus: 'pago' | 'pendente' =
+      acc?.type === 'credito' || instCount > 1 ? 'pendente' : (part.status || 'pendente');
+
+    for (let idx = 0; idx < instCount; idx++) {
+      let due = params.purchaseDate;
+      if (dueOnPurchase) {
+        due = addMonthsPreservingDay(params.purchaseDate, idx);
+      } else if (isCard) {
+        due = calculateCreditCardInvoiceDates(
+          params.purchaseDate,
+          Number(acc!.closing_day),
+          Number(acc!.due_day),
+          idx
+        ).dueDateStr;
+      } else if (instCount > 1) {
+        due = addMonthsPreservingDay(params.purchaseDate, idx);
+      }
+
+      children.push({
+        id: nextId++,
+        description: params.description,
+        amount: amounts[idx],
+        gross_amount: null,
+        discount_amount: 0,
+        type: 'despesa',
+        category_id: params.categoryId,
+        account_id: part.account_id,
+        date: params.purchaseDate,
+        due_date: due,
+        status: childStatus,
+        is_installment: instCount > 1,
+        installment_number: idx + 1,
+        total_installments: instCount,
+        parent_transaction_id: params.parentId,
+        splits: [],
+        responsavel_pagamento: `${COMPOSITE_PART_PREFIX}${part.part_id}`,
+        is_composite_parent: false,
+        payment_method: part.payment_method,
+        purchase_group_id: `COMP-${params.parentId}`,
+        payment_part_id: part.part_id,
+      });
+    }
+  }
+
+  return [parent, ...children];
+}
+
+test('Cenário 16 (Divisão 1-3): Validação rígida de responsáveis (igual, desigual, porcentagem com dízima, bloqueios)', () => {
+  // 1. Divisão igual R$ 1.000 entre João e Maria
+  const okEqual = validatePurchaseDivisions({
+    netAmount: 1000,
+    responsibles: [
+      { name: 'João', amount: 500, status: 'pendente' },
+      { name: 'Maria', amount: 500, status: 'pendente' },
+    ],
+    paymentParts: [{ payment_method: 'pix', account_id: 10, amount: 1000, installments: 1 }],
+    requirePayments: true,
+  });
+  assert.equal(okEqual.valid, true);
+  assert.equal(okEqual.responsiblesRemaining, 0);
+
+  // 2. Soma divergente, valor negativo e valor > total devem ser bloqueados
+  const failMismatch = validatePurchaseDivisions({
+    netAmount: 1000,
+    responsibles: [
+      { name: 'João', amount: 700, status: 'pendente' },
+      { name: 'Maria', amount: 250, status: 'pendente' },
+    ],
+  });
+  assert.equal(failMismatch.valid, false);
+  assert.equal(failMismatch.responsiblesRemaining, 50);
+
+  const failNegative = validatePurchaseDivisions({
+    netAmount: 1000,
+    responsibles: [{ name: 'João', amount: -50, status: 'pendente' }],
+  });
+  assert.equal(failNegative.valid, false);
+
+  const failExceeds = validatePurchaseDivisions({
+    netAmount: 1000,
+    responsibles: [{ name: 'João', amount: 1200, status: 'pendente' }],
+  });
+  assert.equal(failExceeds.valid, false);
+
+  // 3. Divisão percentual (33.33 / 33.33 / 33.34 sobre R$ 100,00 -> soma exatamente R$ 100,00)
+  const pctAmts = distributeByPercentagesCents(100, [33.33, 33.33, 33.34]);
+  assert.equal(round2(pctAmts.reduce((a, b) => a + b, 0)), 100);
+  const okPct = validatePurchaseDivisions({
+    netAmount: 100,
+    responsibles: [
+      { name: 'Ana', amount: pctAmts[0], percentage: 33.33, allocation_mode: 'percent', status: 'pendente' },
+      { name: 'Bruno', amount: pctAmts[1], percentage: 33.33, allocation_mode: 'percent', status: 'pendente' },
+      { name: 'Carla', amount: pctAmts[2], percentage: 33.34, allocation_mode: 'percent', status: 'pendente' },
+    ],
+  });
+  assert.equal(okPct.valid, true);
+});
+
+test('Cenário 17 (Divisão 4-7): Múltiplas formas de pagamento (PIX + Cartão, Cartão A + Cartão B, PIX+Dinheiro+Cartão, bloqueio)', () => {
+  // Bloqueio quando pagamento != total líquido
+  const payMismatch = validatePurchaseDivisions({
+    netAmount: 1000,
+    paymentParts: [
+      { payment_method: 'pix', account_id: 10, amount: 400, installments: 1 },
+      { payment_method: 'credito', account_id: 20, amount: 500, installments: 1 },
+    ],
+    requirePayments: true,
+  });
+  assert.equal(payMismatch.valid, false);
+  assert.equal(payMismatch.paymentsRemaining, 100);
+
+  // Validação válida PIX (R$ 400) + Dinheiro (R$ 200) + Cartão (R$ 400) = R$ 1.000
+  const okTriple = validatePurchaseDivisions({
+    netAmount: 1000,
+    paymentParts: [
+      { payment_method: 'pix', account_id: 10, amount: 400, installments: 1, status: 'pago' },
+      { payment_method: 'dinheiro', account_id: 11, amount: 200, installments: 1, status: 'pago' },
+      { payment_method: 'credito', account_id: 20, amount: 400, installments: 2, status: 'pendente' },
+    ],
+    requirePayments: true,
+  });
+  assert.equal(okTriple.valid, true);
+  assert.equal(okTriple.paymentsRemaining, 0);
+});
+
+test('Cenário 18 (Divisão 8-10, 14-15): Compra completa (3 responsáveis + PIX + 2 Cartões 2x e 4x) sem duplicidade no Dashboard e saldos exatos', () => {
+  const accounts: FinancialAccount[] = [
+    ...makeAccounts(),
+    {
+      id: 22,
+      name: 'Inter Black',
+      type: 'credito',
+      initial_balance: 3000,
+      credit_limit: 3000,
+      closing_day: 25,
+      due_day: 5,
+    },
+  ];
+
+  // Compra em 10/04/2026 de R$ 1.500:
+  // Responsáveis: Ana (500), Bruno (500), Carla (500)
+  // Pagamentos:
+  //   - PIX Conta Corrente: R$ 300 (pago em Abril/2026)
+  //   - Nubank: R$ 400 em 2x (venc. 05/05/2026 e 05/06/2026 -> Maio e Junho)
+  //   - Inter Black: R$ 800 em 4x (venc. 05/05, 05/06, 05/07, 05/08 -> Maio..Agosto)
+  const txs = buildCompositePurchaseFixture({
+    parentId: 5000,
+    description: 'Equipamento Cozinha',
+    netAmount: 1500,
+    purchaseDate: '2026-04-10',
+    categoryId: 3,
+    accounts,
+    responsibles: [
+      { name: 'Ana', amount: 500, status: 'pendente' },
+      { name: 'Bruno', amount: 500, status: 'pendente' },
+      { name: 'Carla', amount: 500, status: 'pendente' },
+    ],
+    parts: [
+      { part_id: 'part_1', payment_method: 'pix', account_id: 10, amount: 300, installments: 1, status: 'pago' },
+      { part_id: 'part_2', payment_method: 'credito', account_id: 20, amount: 400, installments: 2, status: 'pendente' },
+      { part_id: 'part_3', payment_method: 'credito', account_id: 22, amount: 800, installments: 4, status: 'pendente' },
+    ],
+  });
+
+  // 1 parent + 1 PIX + 2 Nubank + 4 Inter = 8 rows
+  assert.equal(txs.length, 8);
+  assert.equal(isCompositeParentTransaction(txs[0]), true);
+  assert.equal(txs.slice(1).every((c) => isCompositeChildTransaction(c)), true);
+
+  // Meta preservado mesmo se parseSplitsSafe ignorar __meta
+  assert.equal(parseSplitsSafe(txs[0].splits).length, 3);
+  assert.equal(extractCompositePurchaseMeta(txs[0])?.payment_parts?.length, 3);
+
+  // Reconstrução do grupo a partir de QUALQUER filho ou do pai retorna o total real R$ 1.500 e 3 formas de pagamento
+  const groupFromChild = resolvePurchaseGroup(txs[4], txs);
+  assert.equal(groupFromChild.isCompositePurchase, true);
+  assert.equal(groupFromChild.parentId, 5000);
+  assert.equal(groupFromChild.totalAmount, 1500);
+  assert.equal(groupFromChild.paymentParts.length, 3);
+  assert.equal(groupFromChild.splits.length, 3);
+  assert.equal(groupFromChild.consolidatedStatus, 'parcial'); // PIX já pago, parcelas cartão pendentes
+
+  // Dashboard em Abril/2026 (month=3):
+  // - Apenas o PIX de R$ 300 impacta saldo líquido da Conta Corrente (2000 -> 1700) e despesa de Abril = 300!
+  // - Cartões NÃO reduzem saldo em conta corrente (Scenario 15) e NÃO duplicam com o pai!
+  const dashApr = computeFinancialDashboard({
+    transactions: txs,
+    accounts,
+    categories,
+    month: 3, // Abril
+    year: 2026,
+  });
+  assert.equal(dashApr.month_expense, 300);
+  assert.equal(dashApr.month_expense_paid, 300);
+  assert.equal(dashApr.month_liquid_expense, 300);
+  assert.equal(dashApr.cash_balance, 2000); // CC(1700) + Carteira(300)
+  const ccApr = dashApr.accounts_summary.find((a) => a.id === 10)!;
+  assert.equal(ccApr.balance, 1700);
+  // Limite comprometido integral em ambos os cartões: Nubank 400 (5000->4600) e Inter 800 (3000->2200)
+  const nubankApr = dashApr.accounts_summary.find((a) => a.id === 20)!;
+  const interApr = dashApr.accounts_summary.find((a) => a.id === 22)!;
+  assert.equal(nubankApr.credit_used, 400);
+  assert.equal(nubankApr.credit_available, 4600);
+  assert.equal(interApr.credit_used, 800);
+  assert.equal(interApr.credit_available, 2200);
+  // Responsáveis computados 1x no mês da compra (sem multiplicar por cada filho!)
+  assert.equal(dashApr.responsibility_details.length, 3);
+  assert.equal(dashApr.responsibility_details.reduce((s, r) => s + r.total, 0), 1500);
+
+  // Dashboard em Maio/2026 (month=4):
+  // - Nubank recebe R$ 200 (1/2), Inter recebe R$ 200 (1/4) -> total despesa Maio = R$ 400, zero duplicação!
+  // - Saldo em conta corrente permanece 1700 (cartões ainda não foram pagos)!
+  const dashMay = computeFinancialDashboard({
+    transactions: txs,
+    accounts,
+    categories,
+    month: 4, // Maio
+    year: 2026,
+  });
+  assert.equal(dashMay.month_expense, 400);
+  assert.equal(dashMay.credit_card_total, 400);
+  assert.equal(dashMay.credit_card_pending, 400);
+  assert.equal(dashMay.accounts_summary.find((a) => a.id === 10)!.balance, 1700);
+  assert.equal(dashMay.expenses_by_category.find((c) => c.category_id === 3)?.value, 400);
+});
+
+test('Cenário 19: Marcar responsável como reembolsado em compra composta NÃO quita fatura do cartão pendente', () => {
+  const accounts = makeAccounts();
+  const txs = buildCompositePurchaseFixture({
+    parentId: 6000,
+    description: 'Compra Equipe',
+    netAmount: 600,
+    purchaseDate: '2026-04-10',
+    categoryId: 2,
+    accounts,
+    responsibles: [
+      { name: 'João', amount: 300, status: 'pago' },
+      { name: 'Maria', amount: 300, status: 'pendente' },
+    ],
+    parts: [
+      { part_id: 'part_1', payment_method: 'pix', account_id: 10, amount: 200, installments: 1, status: 'pago' },
+      { part_id: 'part_2', payment_method: 'credito', account_id: 20, amount: 400, installments: 1, status: 'pendente' },
+    ],
+  });
+
+  // Mesmo com João já tendo reembolsado sua parte, o lançamento no cartão Nubank continua pendente em Maio!
+  const dashMay = computeFinancialDashboard({
+    transactions: txs,
+    accounts,
+    categories,
+    month: 4,
+    year: 2026,
+  });
+  const nubankMay = dashMay.accounts_summary.find((a) => a.id === 20)!;
+  assert.equal(nubankMay.invoice_total, 400);
+  assert.equal(nubankMay.invoice_pending, 400);
+  assert.equal(nubankMay.invoice_paid, 0);
+
+  // Em Abril, João consta como pago (300) e Maria como pendente (300)
+  const dashApr = computeFinancialDashboard({
+    transactions: txs,
+    accounts,
+    categories,
+    month: 3,
+    year: 2026,
+  });
+  const joao = dashApr.responsibility_details.find((r) => r.name === 'João')!;
+  const maria = dashApr.responsibility_details.find((r) => r.name === 'Maria')!;
+  assert.equal(joao.paid, 300);
+  assert.equal(joao.pending, 0);
+  assert.equal(maria.paid, 0);
+  assert.equal(maria.pending, 300);
+});
+

@@ -105,9 +105,29 @@ export interface FinancialAccount {
   due_on_purchase?: boolean | null;
 }
 
+export type PaymentMethodType =
+  | 'pix'
+  | 'dinheiro'
+  | 'debito'
+  | 'credito'
+  | 'boleto'
+  | 'transferencia'
+  | 'outro';
+
 export interface FinancialTransactionSplit {
   name: string;
   amount: number;
+  percentage?: number;
+  allocation_mode?: 'value' | 'percent';
+  status?: 'pago' | 'pendente';
+}
+
+export interface FinancialPaymentPart {
+  part_id?: string;
+  payment_method: PaymentMethodType | string;
+  account_id: number | null;
+  amount: number;
+  installments?: number;
   status?: 'pago' | 'pendente';
 }
 
@@ -130,6 +150,12 @@ export interface FinancialTransaction {
   is_transfer?: boolean;
   transfer_account_id?: number | null;
   transfer_group_id?: string | null;
+  is_composite_parent?: boolean;
+  payment_method?: string | null;
+  purchase_group_id?: string | null;
+  payment_part_id?: string | null;
+  responsavel_pagamento?: string | null;
+  payment_parts?: FinancialPaymentPart[];
   splits?: FinancialTransactionSplit[];
   financial_categories?: { name: string } | null;
   financial_accounts?: { name: string } | null;

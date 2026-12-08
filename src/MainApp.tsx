@@ -60,7 +60,7 @@ import {
 import { motion, AnimatePresence } from 'motion/react';
 import { cn } from './lib/utils';
 import { Session, SupabaseClient } from '@supabase/supabase-js';
-import { Subject, Attendance, Activities, WebContent, DashboardData, Period, FinancialCategory, FinancialAccount, FinancialTransaction, Client, ClientSale, ClientInstallment, PersonalTask, PersonalHabit, PersonalHabitLog, PersonalDailyCheckin, DailyMood } from './types';
+import { Subject, Attendance, Activities, WebContent, DashboardData, Period, FinancialCategory, FinancialAccount, FinancialTransaction, FinancialTransactionSplit, PaymentMethodType, Client, ClientSale, ClientInstallment, PersonalTask, PersonalHabit, PersonalHabitLog, PersonalDailyCheckin, DailyMood } from './types';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { toPng } from 'html-to-image';
@@ -83,6 +83,12 @@ import {
   getCreditCardInvoiceWindow,
   doesTransactionBelongToCompetence,
   distributeInstallmentsCents,
+  distributeByPercentagesCents,
+  validatePurchaseDivisions,
+  isCompositeParentTransaction,
+  isCompositeChildTransaction,
+  getPaymentMethodLabel,
+  inferDefaultPaymentMethod,
   resolvePurchaseGroup,
   buildPurchaseGroupSummaryMap,
   getTransactionPaidAndPending,
@@ -408,6 +414,24 @@ export default function MainApp({ onLogout, session, supabaseClient }: { onLogou
   const [finCategoryForm, setFinCategoryForm] = useState({ name: '', type: 'despesa' });
   
   const [finAccountForm, setFinAccountForm] = useState({ name: '', initial_balance: '', credit_limit: '', type: 'corrente', closing_day: '', due_day: '', due_on_purchase: false });
+  type FormPaymentPart = {
+    part_id: string;
+    payment_method: PaymentMethodType;
+    account_id: string;
+    amount: string;
+    amountTouched: boolean;
+    installments: string;
+    status: 'pago' | 'pendente';
+  };
+  const createDefaultPaymentPart = (idx = 1): FormPaymentPart => ({
+    part_id: `part_${idx}`,
+    payment_method: 'pix',
+    account_id: '',
+    amount: '',
+    amountTouched: false,
+    installments: '1',
+    status: 'pago',
+  });
   const createEmptyFinTxForm = () => ({
     description: '',
     amount: '',
@@ -422,9 +446,12 @@ export default function MainApp({ onLogout, session, supabaseClient }: { onLogou
     status: 'pago',
     is_installment: false,
     total_installments: '1',
-    splits: [] as { name: string; amount: number; status?: 'pago' | 'pendente' }[]
+    responsibleMode: 'value' as 'value' | 'percent',
+    splits: [] as FinancialTransactionSplit[],
+    payment_parts: [createDefaultPaymentPart(1)] as FormPaymentPart[],
   });
   const [finTransactionForm, setFinTransactionForm] = useState(createEmptyFinTxForm);
+  const [inlineNewRespPrompt, setInlineNewRespPrompt] = useState<{ index: number; name: string } | null>(null);
   const [selectedCreditCardId, setSelectedCreditCardId] = useState<string>('');
   const [payInvoiceModal, setPayInvoiceModal] = useState<{
     cardId: number;
@@ -445,6 +472,7 @@ export default function MainApp({ onLogout, session, supabaseClient }: { onLogou
     status: 'pendente' as 'pendente' | 'pago'
   });
   const [expandedTransactions, setExpandedTransactions] = useState<Set<number>>(new Set());
+  const [expandedPurchaseDetails, setExpandedPurchaseDetails] = useState<Set<number>>(new Set());
   const [finExtractFilter, setFinExtractFilter] = useState({
     type: 'all',
     category_id: 'all',
@@ -465,6 +493,154 @@ export default function MainApp({ onLogout, session, supabaseClient }: { onLogou
       newSet.add(id);
     }
     setExpandedTransactions(newSet);
+  };
+
+  const togglePurchaseDetails = (id: number) => {
+    setExpandedPurchaseDetails((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const renderPurchaseDetailsPanel = (groupSummary: ResolvedPurchaseGroup) => {
+    return (
+      <div className="px-4 py-3.5 bg-gray-50/80 dark:bg-white/[0.025] border-t border-gray-100 dark:border-white/[0.06] space-y-3.5 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-gray-200/60 dark:border-white/[0.06]">
+          <div className="flex flex-wrap items-center gap-3 tabular-nums text-[11px] text-gray-600 dark:text-zinc-300">
+            <span>
+              Total: <strong className="text-gray-900 dark:text-zinc-100">R$ {groupSummary.totalAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</strong>
+            </span>
+            {groupSummary.discountAmount > 0 && (
+              <span className="text-emerald-600 dark:text-emerald-400">
+                (Bruto R$ {groupSummary.grossAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })} • Desc R$ {groupSummary.discountAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })})
+              </span>
+            )}
+            <span>
+              Pago: <strong className="text-emerald-600 dark:text-emerald-400">R$ {groupSummary.paidAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</strong>
+            </span>
+            <span>
+              Pendente: <strong className="text-amber-600 dark:text-amber-400">R$ {groupSummary.pendingAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</strong>
+            </span>
+          </div>
+          <span className="text-[10px] font-bold uppercase tracking-wider text-gray-400 dark:text-zinc-500">
+            Detalhamento da compra
+          </span>
+        </div>
+
+        {/* Formas de Pagamento */}
+        <div className="space-y-2">
+          <p className="text-[10px] font-bold uppercase tracking-wider text-gray-500 dark:text-zinc-400">
+            Formas de pagamento ({groupSummary.paymentParts.length})
+          </p>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+            {groupSummary.paymentParts.map((part, pIdx) => {
+              const pAcc = finAccounts.find((a) => a.id === Number(part.account_id));
+              return (
+                <div
+                  key={part.part_id || pIdx}
+                  className="p-2.5 rounded-xl bg-white dark:bg-zinc-900/80 border border-gray-200/80 dark:border-white/[0.07] space-y-2"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-bold text-gray-800 dark:text-zinc-100">
+                        {getPaymentMethodLabel(part.payment_method)}
+                        {part.installments > 1 && (
+                          <span className="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 text-[10px] font-bold">
+                            {part.installments}x
+                          </span>
+                        )}
+                      </span>
+                      <p className="text-[11px] text-gray-500 dark:text-zinc-400 truncate">
+                        {pAcc?.name || 'Conta removida'}
+                      </p>
+                    </div>
+                    <div className="text-right shrink-0 tabular-nums">
+                      <p className="font-bold text-gray-900 dark:text-zinc-100">
+                        R$ {Number(part.amount).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                      </p>
+                      <span className={cn(
+                        "text-[10px] font-bold",
+                        part.pendingCount === 0
+                          ? "text-emerald-600 dark:text-emerald-400"
+                          : part.paidCount > 0
+                          ? "text-amber-600 dark:text-amber-400"
+                          : "text-gray-400 dark:text-zinc-500"
+                      )}>
+                        {part.pendingCount === 0 ? 'Quitado' : part.paidCount > 0 ? `${part.paidCount}/${part.children.length} pagas` : 'Pendente'}
+                      </span>
+                    </div>
+                  </div>
+                  {part.children.length > 0 && (
+                    <div className="space-y-1 pt-1.5 border-t border-gray-100 dark:border-white/[0.06]">
+                      {part.children.map((ch) => (
+                        <div key={ch.id} className="flex items-center justify-between gap-2 text-[11px] tabular-nums">
+                          <span className="text-gray-600 dark:text-zinc-300 truncate">
+                            {ch.is_installment ? `Parcela ${ch.installment_number}/${ch.total_installments}` : 'À vista'}
+                            {ch.due_date ? ` • Venc ${formatDateString(ch.due_date)}` : ''}
+                          </span>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <span className="font-semibold text-gray-800 dark:text-zinc-200">
+                              R$ {Number(ch.amount).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleToggleSingleInstallmentStatus(ch)}
+                              className={cn(
+                                "px-2 py-0.5 rounded font-bold text-[10px] cursor-pointer transition-colors",
+                                ch.status === 'pago'
+                                  ? "bg-emerald-50 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100"
+                                  : "bg-gray-100 dark:bg-white/[0.08] text-gray-600 dark:text-zinc-300 hover:bg-emerald-600 hover:text-white"
+                              )}
+                              title="Alternar status deste pagamento/parcela"
+                            >
+                              {ch.status === 'pago' ? 'Pago' : 'Pendente'}
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Responsáveis */}
+        {groupSummary.splits.length > 0 && (
+          <div className="space-y-1.5">
+            <p className="text-[10px] font-bold uppercase tracking-wider text-gray-500 dark:text-zinc-400">
+              Responsáveis ({groupSummary.splits.length})
+            </p>
+            <div className="flex flex-wrap gap-2">
+              {groupSummary.splits.map((sp, sIdx) => (
+                <button
+                  key={sIdx}
+                  type="button"
+                  onClick={() => handleToggleSplitStatus(groupSummary.anchor, sIdx)}
+                  className={cn(
+                    "flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold transition-all cursor-pointer tabular-nums",
+                    sp.status === 'pago'
+                      ? "bg-emerald-50 dark:bg-emerald-500/15 border-emerald-200 dark:border-emerald-500/30 text-emerald-700 dark:text-emerald-300"
+                      : "bg-white dark:bg-zinc-900 border-gray-200 dark:border-white/[0.08] text-gray-700 dark:text-zinc-200 hover:border-indigo-400"
+                  )}
+                  title="Clique para alternar pagamento deste responsável"
+                >
+                  <span className={sp.status === 'pago' ? "line-through" : ""}>{sp.name}</span>
+                  <span className="font-bold">R$ {Number(sp.amount).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</span>
+                  {sp.percentage != null && (
+                    <span className="text-[10px] opacity-70">({Number(sp.percentage).toFixed(1)}%)</span>
+                  )}
+                  {sp.status === 'pago' && <Check size={11} />}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+    );
   };
 
   const fetchWithAuth = useCallback(async (url: string, options: RequestInit = {}) => {
@@ -1152,15 +1328,59 @@ Escalas GMNL ${year}`;
     const group = resolvePurchaseGroup(t, finTransactions);
     const safeGross = Number.isFinite(group.grossAmount) ? group.grossAmount : round2(Number(t.amount || 0));
     const safeDiscount = Number.isFinite(group.discountAmount) ? group.discountAmount : 0;
+    const netTotal = round2(Math.max(0, safeGross - safeDiscount));
+    const hydratedParts: FormPaymentPart[] =
+      group.paymentParts.length > 0
+        ? group.paymentParts.map((p, idx) => {
+            const pAcc = finAccounts.find((a) => a.id === Number(p.account_id));
+            const rawMethod =
+              p.payment_method && p.payment_method !== 'outro'
+                ? (p.payment_method as PaymentMethodType)
+                : inferDefaultPaymentMethod(pAcc);
+            return {
+              part_id: p.part_id || `part_${idx + 1}`,
+              payment_method: rawMethod,
+              account_id: p.account_id != null ? String(p.account_id) : '',
+              amount: Number(p.amount || 0).toFixed(2),
+              amountTouched: true,
+              installments: String(Math.max(1, Number(p.installments || 1))),
+              status: p.status === 'pago' ? 'pago' : 'pendente',
+            };
+          })
+        : [
+            {
+              part_id: 'part_1',
+              payment_method: inferDefaultPaymentMethod(finAccounts.find((a) => a.id === Number(group.anchor.account_id))),
+              account_id: group.anchor.account_id?.toString() || '',
+              amount: netTotal.toFixed(2),
+              amountTouched: true,
+              installments: String(group.totalInstallments || 1),
+              status: group.anchor.status === 'pago' ? 'pago' : 'pendente',
+            },
+          ];
+
+    const respMode = group.responsibleMode || 'value';
+    const hydratedSplits = parseSplitsSafe(group.splits).map((sp) => ({
+      ...sp,
+      allocation_mode: respMode,
+      percentage:
+        sp.percentage != null
+          ? Number(sp.percentage)
+          : netTotal > 0
+          ? Number(((Number(sp.amount || 0) / netTotal) * 100).toFixed(2))
+          : 0,
+    }));
+
     setEditingFinTransaction(t);
-    setEditingPurchaseGroup(group.isInstallmentPurchase ? group : null);
+    setEditingPurchaseGroup(group.isInstallmentPurchase || group.isCompositePurchase ? group : null);
+    setInlineNewRespPrompt(null);
     setFinTransactionForm({
       description: group.anchor.description || t.description || '',
       amount: safeGross.toFixed(2),
       discount: safeDiscount > 0 ? safeDiscount.toFixed(2) : '',
       type: group.anchor.type || t.type,
       category_id: group.anchor.category_id?.toString() || '',
-      account_id: group.anchor.account_id?.toString() || '',
+      account_id: hydratedParts[0]?.account_id || group.anchor.account_id?.toString() || '',
       to_account_id: '',
       is_transfer: false,
       date: group.purchaseDate || normalizeDateStr(group.anchor.date || t.date),
@@ -1168,7 +1388,9 @@ Escalas GMNL ${year}`;
       status: group.anchor.status || t.status,
       is_installment: group.isInstallmentPurchase,
       total_installments: group.totalInstallments.toString(),
-      splits: parseSplitsSafe(group.splits),
+      responsibleMode: respMode,
+      splits: hydratedSplits,
+      payment_parts: hydratedParts,
     });
     setActiveTab('fin_transactions');
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -1187,7 +1409,7 @@ Escalas GMNL ${year}`;
           { ...inst, status: nextStatus, splits: nextSplits },
           nextTxs
         );
-        setEditingPurchaseGroup(refreshed.isInstallmentPurchase ? refreshed : null);
+        setEditingPurchaseGroup(refreshed.isInstallmentPurchase || refreshed.isCompositePurchase ? refreshed : null);
       }
 
       const res = await fetchWithAuth(`/api/finance/transactions/${inst.id}?scope=single`, {
@@ -1251,7 +1473,7 @@ Escalas GMNL ${year}`;
 
       const discountAmount = round2(Number(finTransactionForm.discount) || 0);
       if (discountAmount < 0 || discountAmount >= grossAmount) {
-        dialogAlert('O valor do desconto deve ser menor que o valor bruto da compra.', 'Atenção');
+        dialogAlert('O valor do desconto deve ser não-negativo e menor que o valor bruto da compra.', 'Atenção');
         return;
       }
 
@@ -1262,21 +1484,156 @@ Escalas GMNL ${year}`;
         return;
       }
 
-      if (!finTransactionForm.account_id) {
-        dialogAlert('Por favor, selecione uma conta ou cartão.', 'Atenção');
+      const isExpenseSplitFlow = finTransactionForm.type === 'despesa' || Boolean(editingPurchaseGroup?.isCompositePurchase);
+
+      // Prepare responsibles (recalculate exact cents in percent mode)
+      let cleanSplits = parseSplitsSafe(finTransactionForm.splits).map((s) => ({
+        ...s,
+        allocation_mode: finTransactionForm.responsibleMode,
+      }));
+      if (finTransactionForm.responsibleMode === 'percent' && cleanSplits.length > 0) {
+        const pctValues = finTransactionForm.splits
+          .filter((s) => String(s.name || '').trim().length > 0)
+          .map((s) => Number(s.percentage ?? 0));
+        const pctSum = round2(pctValues.reduce((a, b) => a + (Number.isFinite(b) ? b : 0), 0));
+        if (pctValues.some((p) => !Number.isFinite(p) || p < 0 || p > 100)) {
+          dialogAlert('Percentual inválido nos responsáveis (deve estar entre 0% e 100%).', 'Divisão da compra inválida');
+          return;
+        }
+        if (Math.abs(pctSum - 100) > 0.05) {
+          dialogAlert(
+            `A soma dos percentuais dos responsáveis (${pctSum.toFixed(2)}%) deve ser igual a 100%.`,
+            'Divisão da compra inválida'
+          );
+          return;
+        }
+        const exactAmounts = distributeByPercentagesCents(netAmount, pctValues);
+        cleanSplits = cleanSplits.map((s, idx) => ({
+          ...s,
+          percentage: pctValues[idx],
+          amount: exactAmounts[idx],
+          allocation_mode: 'percent' as const,
+        }));
+      }
+
+      // Check incomplete responsible rows (amount > 0 without selected name)
+      const hasUnnamedResp = finTransactionForm.splits.some((s) => !String(s.name || '').trim());
+      if (hasUnnamedResp) {
+        dialogAlert('Selecione o nome de todos os responsáveis adicionados ou remova linhas vazias.', 'Divisão da compra inválida');
         return;
       }
 
-      const cleanSplits = parseSplitsSafe(finTransactionForm.splits);
+      if (isExpenseSplitFlow) {
+        const normalizedParts = finTransactionForm.payment_parts.map((p, idx) => {
+          const autoSingleAmt =
+            finTransactionForm.payment_parts.length === 1 && !p.amountTouched ? netAmount : round2(Number(p.amount) || 0);
+          const pAcc = finAccounts.find((a) => String(a.id) === String(p.account_id));
+          const isCardPart = p.payment_method === 'credito' || pAcc?.type === 'credito';
+          const instCount = isCardPart ? Math.max(1, Math.floor(Number(p.installments) || 1)) : 1;
+          return {
+            part_id: p.part_id || `part_${idx + 1}`,
+            payment_method: p.payment_method,
+            account_id: p.account_id ? Number(p.account_id) : null,
+            amount: autoSingleAmt,
+            installments: instCount,
+            status: (isCardPart || instCount > 1 ? 'pendente' : p.status) as 'pago' | 'pendente',
+          };
+        });
 
-      // Validate splits if provided
+        const validation = validatePurchaseDivisions({
+          netAmount,
+          responsibles: cleanSplits,
+          paymentParts: normalizedParts,
+          requirePayments: true,
+        });
+
+        if (!validation.valid) {
+          dialogAlert(validation.error || 'Verifique os valores da divisão da compra.', 'Divisão da compra inválida');
+          return;
+        }
+
+        // Confirm if editing reduces paid installments on single-card or composite purchase
+        if (editingFinTransaction && editingPurchaseGroup) {
+          for (const prevPart of editingPurchaseGroup.paymentParts) {
+            const newPart = normalizedParts.find((np) => np.part_id === prevPart.part_id) ||
+              normalizedParts.find((np) => Number(np.account_id) === Number(prevPart.account_id));
+            if (newPart && newPart.installments < prevPart.children.length) {
+              const removedPaid = prevPart.children.slice(newPart.installments).some((c) => c.status === 'pago');
+              if (removedPaid) {
+                const okReduce = await dialogConfirm(
+                  `Ao reduzir parcelas já pagas em uma das formas de pagamento, essas parcelas serão removidas. Deseja continuar?`
+                );
+                if (!okReduce) return;
+              }
+            }
+          }
+        }
+
+        const isSinglePart = normalizedParts.length === 1;
+        const onlyPart = normalizedParts[0];
+        const payload: any = {
+          description: finTransactionForm.description.trim(),
+          amount: netAmount,
+          gross_amount: grossAmount,
+          discount_amount: discountAmount,
+          type: finTransactionForm.type,
+          category_id: finTransactionForm.category_id,
+          account_id: onlyPart.account_id,
+          date: normalizeDateStr(finTransactionForm.date),
+          is_installment: isSinglePart && onlyPart.installments > 1,
+          total_installments: isSinglePart ? onlyPart.installments : 1,
+          status: onlyPart.status,
+          payment_method: isSinglePart ? onlyPart.payment_method : 'multi',
+          responsible_mode: finTransactionForm.responsibleMode,
+          splits: cleanSplits,
+          payment_parts: normalizedParts,
+        };
+
+        let res: Response;
+        if (editingFinTransaction) {
+          const targetTxId = editingPurchaseGroup?.parentId || editingFinTransaction.id;
+          payload.apply_mode = 'total';
+          res = await fetchWithAuth(`/api/finance/transactions/${targetTxId}?scope=all`, {
+            method: 'PUT',
+            body: JSON.stringify(payload),
+          });
+        } else {
+          res = await fetchWithAuth('/api/finance/transactions', {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          });
+        }
+
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({ message: res.statusText }));
+          dialogAlert(`Erro ao salvar lançamento: ${err.error || err.message || JSON.stringify(err)}`);
+          return;
+        }
+
+        setFinTransactionForm(createEmptyFinTxForm());
+        setEditingFinTransaction(null);
+        setEditingPurchaseGroup(null);
+        setInlineNewRespPrompt(null);
+        fetchFinancialData();
+        dialogAlert('Lançamento salvo com sucesso!', 'Sucesso');
+        return;
+      }
+
+      // Income ('receita') flow
+      if (!finTransactionForm.account_id) {
+        dialogAlert('Por favor, selecione uma conta.', 'Atenção');
+        return;
+      }
+
       if (cleanSplits.length > 0) {
-        const splitsSum = round2(cleanSplits.reduce((acc, s) => acc + (Number(s.amount) || 0), 0));
-        if (Math.abs(splitsSum - netAmount) > 0.05) {
-          const proceed = await dialogConfirm(
-            `A soma dos responsáveis (R$ ${splitsSum.toFixed(2)}) difere do valor líquido (R$ ${netAmount.toFixed(2)}). Deseja continuar mesmo assim?`
-          );
-          if (!proceed) return;
+        const validation = validatePurchaseDivisions({
+          netAmount,
+          responsibles: cleanSplits,
+          requirePayments: false,
+        });
+        if (!validation.valid) {
+          dialogAlert(validation.error || 'Soma dos responsáveis inválida.', 'Divisão inválida');
+          return;
         }
       }
 
@@ -1307,7 +1664,6 @@ Escalas GMNL ${year}`;
         );
 
         if (wasInstallment || payload.is_installment) {
-          // Editing an installment purchase ALWAYS edits the complete original purchase without prompting for scope
           if (wasInstallment && editingPurchaseGroup && instCount < editingPurchaseGroup.siblings.length) {
             const removedPaid = editingPurchaseGroup.siblings.slice(instCount).some((s) => s.status === 'pago');
             if (removedPaid) {
@@ -1320,16 +1676,7 @@ Escalas GMNL ${year}`;
           scope = 'all';
           payload.apply_mode = 'total';
         } else {
-          // Single transaction edit: respect split abatement status consistency
-          const hasPendingSplit = cleanSplits.some((s) => s.status !== 'pago');
-          const paidSplitsSum = round2(cleanSplits.reduce((s, sp) => s + (sp.status === 'pago' ? sp.amount : 0), 0));
-          if (cleanSplits.length > 0 && hasPendingSplit) {
-            payload.status = 'pendente';
-          } else if (cleanSplits.length > 0 && paidSplitsSum >= netAmount - 0.05) {
-            payload.status = 'pago';
-          } else {
-            payload.status = finTransactionForm.status;
-          }
+          payload.status = finTransactionForm.status;
         }
 
         const targetTxId =
@@ -1342,21 +1689,7 @@ Escalas GMNL ${year}`;
           body: JSON.stringify(payload)
         });
       } else {
-        // Every new installment purchase MUST initialize automatically with all installments as 'pendente'
-        if (payload.is_installment) {
-          payload.status = 'pendente';
-          payload.splits = cleanSplits.map((s) => ({ ...s, status: 'pendente' }));
-        } else {
-          const hasPendingSplit = cleanSplits.some((s) => s.status !== 'pago');
-          const paidSplitsSum = round2(cleanSplits.reduce((s, sp) => s + (sp.status === 'pago' ? sp.amount : 0), 0));
-          if (cleanSplits.length > 0 && hasPendingSplit) {
-            payload.status = 'pendente';
-          } else if (cleanSplits.length > 0 && paidSplitsSum >= netAmount - 0.05) {
-            payload.status = 'pago';
-          } else {
-            payload.status = finTransactionForm.status;
-          }
-        }
+        payload.status = payload.is_installment ? 'pendente' : finTransactionForm.status;
         res = await fetchWithAuth('/api/finance/transactions', {
           method: 'POST',
           body: JSON.stringify(payload)
@@ -1372,6 +1705,7 @@ Escalas GMNL ${year}`;
       setFinTransactionForm(createEmptyFinTxForm());
       setEditingFinTransaction(null);
       setEditingPurchaseGroup(null);
+      setInlineNewRespPrompt(null);
       fetchFinancialData();
       dialogAlert('Lançamento salvo com sucesso!', 'Sucesso');
     } catch (e) {
@@ -1449,6 +1783,23 @@ Escalas GMNL ${year}`;
       const transaction = typeof txOrId === 'object' ? txOrId : finTransactions.find(t => t.id === txOrId);
       if (!transaction) return;
 
+      const group = resolvePurchaseGroup(transaction, finTransactions);
+      if (group.isCompositePurchase) {
+        if (!(await dialogConfirm(
+          `Esta compra dividida ("${group.anchor.description}") possui ${group.paymentParts.length} formas de pagamento. Ao excluir, o lançamento principal, todos os pagamentos, parcelas e responsáveis vinculados serão removidos. Deseja continuar?`
+        ))) return;
+
+        const res = await fetchWithAuth(`/api/finance/transactions/${group.parentId}?scope=all`, { method: 'DELETE' });
+        if (res.ok) {
+          fetchFinancialData();
+          dialogAlert('Compra dividida excluída com sucesso!', 'Sucesso');
+        } else {
+          const err = await res.json().catch(() => ({}));
+          dialogAlert(`Erro ao excluir: ${err.message || err.error || 'Falha na exclusão'}`);
+        }
+        return;
+      }
+
       const isInst = transaction.is_installment && (Number(transaction.total_installments || 1) > 1);
       let scope = 'all';
 
@@ -1474,7 +1825,7 @@ Escalas GMNL ${year}`;
         dialogAlert('Lançamento excluído com sucesso!', 'Sucesso');
       } else {
         const err = await res.json().catch(() => ({}));
-        dialogAlert(`Erro ao excluir: ${err.message || 'Falha na exclusão'}`);
+        dialogAlert(`Erro ao excluir: ${err.message || err.error || 'Falha na exclusão'}`);
       }
     } catch (err) {
       console.error("Error in handleDeleteFinTransaction:", err);
@@ -1492,15 +1843,20 @@ Escalas GMNL ${year}`;
           : sp
       );
 
+      const isComposite = isCompositeParentTransaction(transaction);
       const splitsSum = round2(newSplits.reduce((s, sp) => s + Number(sp.amount || 0), 0));
       const allSplitsPaid = newSplits.length > 0 && newSplits.every((s) => s.status === 'pago');
-      // Only mark the full transaction/installment as 'pago' when ALL splits are paid AND cover the transaction total
-      const newStatus: 'pago' | 'pendente' =
-        allSplitsPaid && splitsSum >= Number(transaction.amount || 0) - 0.05 ? 'pago' : 'pendente';
+      const newStatus: 'pago' | 'pendente' = isComposite
+        ? transaction.status
+        : allSplitsPaid && splitsSum >= Number(transaction.amount || 0) - 0.05
+        ? 'pago'
+        : 'pendente';
 
       setFinTransactions((prev) =>
         prev.map((tr) =>
-          tr.id === transaction.id ? { ...tr, splits: newSplits, status: newStatus } : tr
+          tr.id === transaction.id
+            ? { ...tr, splits: isComposite ? tr.splits : newSplits, status: newStatus }
+            : tr
         )
       );
 
@@ -1508,7 +1864,8 @@ Escalas GMNL ${year}`;
         method: 'PUT',
         body: JSON.stringify({
           splits: newSplits,
-          status: newStatus
+          status: newStatus,
+          ...(isComposite ? { preserve_payment_status: true } : {}),
         })
       });
 
@@ -4022,13 +4379,39 @@ Escalas GMNL ${year}`;
 
                 const filteredTransactions = finTransactions
                   .filter(t => {
+                    // Composite children are aggregated inside their principal composite purchase row (zero duplication)
+                    if (isCompositeChildTransaction(t)) return false;
+
+                    const isComposite = isCompositeParentTransaction(t);
+                    const group = isComposite ? purchaseGroupSummaryMap.get(Number(t.id)) : undefined;
                     const account = finAccounts.find(a => a.id === t.account_id);
+
                     if (!finExtractFilter.showAllMonths) {
-                      if (!doesTransactionBelongToCompetence(t, account, finFilter.year, finFilter.month)) return false;
+                      if (isComposite && group && finExtractFilter.account_id !== 'all') {
+                        const hasMatchingMonthChild = group.siblings.some((sib) => {
+                          if (sib.account_id?.toString() !== finExtractFilter.account_id) return false;
+                          const sibAcc = finAccounts.find((a) => a.id === sib.account_id);
+                          return doesTransactionBelongToCompetence(sib, sibAcc, finFilter.year, finFilter.month);
+                        });
+                        if (!hasMatchingMonthChild) return false;
+                      } else if (!doesTransactionBelongToCompetence(t, account, finFilter.year, finFilter.month)) {
+                        return false;
+                      }
                     }
+
                     if (finExtractFilter.type !== 'all' && t.type !== finExtractFilter.type) return false;
                     if (finExtractFilter.category_id !== 'all' && t.category_id?.toString() !== finExtractFilter.category_id) return false;
-                    if (finExtractFilter.account_id !== 'all' && t.account_id?.toString() !== finExtractFilter.account_id) return false;
+
+                    if (finExtractFilter.account_id !== 'all') {
+                      if (isComposite && group) {
+                        const hasAcc = group.paymentParts.some((p) => p.account_id?.toString() === finExtractFilter.account_id) ||
+                          group.siblings.some((s) => s.account_id?.toString() === finExtractFilter.account_id);
+                        if (!hasAcc) return false;
+                      } else if (t.account_id?.toString() !== finExtractFilter.account_id) {
+                        return false;
+                      }
+                    }
+
                     const parsedSplits = parseSplitsSafe(t.splits);
                     const matchedSplit = respFilter
                       ? parsedSplits.find(s => s.name.toLowerCase() === respFilter)
@@ -4038,6 +4421,8 @@ Escalas GMNL ${year}`;
                     if (finExtractFilter.status !== 'all') {
                       const effectiveStatus = matchedSplit
                         ? (t.status === 'pago' ? 'pago' : (matchedSplit.status || 'pendente'))
+                        : isComposite && group
+                        ? (group.consolidatedStatus === 'quitada' ? 'pago' : 'pendente')
                         : t.status;
                       if (effectiveStatus !== finExtractFilter.status) return false;
                     }
@@ -4060,6 +4445,20 @@ Escalas GMNL ${year}`;
                   if (respFilter) {
                     const sp = parseSplitsSafe(t.splits).find(s => s.name.toLowerCase() === respFilter);
                     return Number(sp?.amount || 0);
+                  }
+                  if (isCompositeParentTransaction(t) && finExtractFilter.account_id !== 'all') {
+                    const group = purchaseGroupSummaryMap.get(Number(t.id));
+                    if (group) {
+                      const matchingSibs = group.siblings.filter((sib) => {
+                        if (sib.account_id?.toString() !== finExtractFilter.account_id) return false;
+                        if (!finExtractFilter.showAllMonths) {
+                          const sibAcc = finAccounts.find((a) => a.id === sib.account_id);
+                          return doesTransactionBelongToCompetence(sib, sibAcc, finFilter.year, finFilter.month);
+                        }
+                        return true;
+                      });
+                      return round2(matchingSibs.reduce((s, c) => s + Number(c.amount || 0), 0));
+                    }
                   }
                   return Number(t.amount || 0);
                 };
@@ -4085,6 +4484,23 @@ Escalas GMNL ${year}`;
                     const sp = parseSplitsSafe(t.splits).find(s => s.name.toLowerCase() === respFilter);
                     const isSpPaid = t.status === 'pago' || sp?.status === 'pago';
                     return sum + (isSpPaid ? Number(sp?.amount || 0) : 0);
+                  }
+                  if (isCompositeParentTransaction(t)) {
+                    const group = purchaseGroupSummaryMap.get(Number(t.id));
+                    if (group) {
+                      if (finExtractFilter.account_id !== 'all') {
+                        const matchingSibs = group.siblings.filter((sib) => {
+                          if (sib.account_id?.toString() !== finExtractFilter.account_id) return false;
+                          if (!finExtractFilter.showAllMonths) {
+                            const sibAcc = finAccounts.find((a) => a.id === sib.account_id);
+                            return doesTransactionBelongToCompetence(sib, sibAcc, finFilter.year, finFilter.month);
+                          }
+                          return true;
+                        });
+                        return sum + round2(matchingSibs.reduce((s, c) => s + (c.status === 'pago' ? Number(c.amount || 0) : 0), 0));
+                      }
+                      return sum + group.paidAmount;
+                    }
                   }
                   return sum + getTransactionPaidAndPending(t).paid;
                 }, 0));
@@ -4186,12 +4602,14 @@ Escalas GMNL ${year}`;
                       ) : (
                         filteredTransactions.map(t => {
                           const isExpanded = expandedTransactions.has(t.id);
+                          const isDetailsOpen = expandedPurchaseDetails.has(t.id);
                           const isLongDescription = t.description.length > 40;
                           const displayDescription = isExpanded || !isLongDescription ? t.description : `${t.description.substring(0, 40)}...`;
                           const category = finCategories.find(c => c.id === t.category_id);
                           const account = finAccounts.find(a => a.id === t.account_id);
                           const isTransfer = isTransferTransaction(t, category?.name || '');
                           const isInvPay = isInvoicePaymentTransaction(t, category?.name || '');
+                          const isComposite = isCompositeParentTransaction(t);
                           const parsedSplits = parseSplitsSafe(t.splits);
                           const matchedRespSplitIdx = respFilter
                             ? parsedSplits.findIndex(s => s.name.toLowerCase() === respFilter)
@@ -4199,14 +4617,25 @@ Escalas GMNL ${year}`;
                           const matchedRespSplit = matchedRespSplitIdx >= 0 ? parsedSplits[matchedRespSplitIdx] : null;
 
                           const { paid: txPaid, pending: txPending, isPartiallyPaid } = getTransactionPaidAndPending(t);
-                          const groupSummary = t.is_installment && Number(t.total_installments || 1) > 1
+                          const groupSummary = isComposite || (t.is_installment && Number(t.total_installments || 1) > 1)
                             ? purchaseGroupSummaryMap.get(Number(t.id))
                             : undefined;
 
-                          const displayValue = matchedRespSplit ? matchedRespSplit.amount : Number(t.amount);
+                          const displayValue = matchedRespSplit ? matchedRespSplit.amount : getEffectiveExtractAmount(t);
                           const rowStatus = matchedRespSplit
                             ? (t.status === 'pago' ? 'pago' : (matchedRespSplit.status || 'pendente'))
+                            : isComposite && groupSummary
+                            ? (groupSummary.consolidatedStatus === 'quitada' ? 'pago' : groupSummary.consolidatedStatus === 'parcial' ? 'parcial' : 'pendente')
                             : (isPartiallyPaid ? 'parcial' : t.status);
+
+                          const compositePaymentSummary = isComposite && groupSummary
+                            ? groupSummary.paymentParts
+                                .map((p) => {
+                                  const accName = finAccounts.find((a) => a.id === Number(p.account_id))?.name || getPaymentMethodLabel(p.payment_method);
+                                  return `${getPaymentMethodLabel(p.payment_method)}${p.installments > 1 ? ` ${p.installments}x` : ''} (${accName})`;
+                                })
+                                .join(' + ')
+                            : '';
 
                           return (
                             <div key={t.id} className="bg-white dark:bg-[#1c1c1e] rounded-2xl border border-gray-100 dark:border-white/[0.08] shadow-sm overflow-hidden group hover:border-indigo-200 dark:hover:border-indigo-500/30 transition-all">
@@ -4221,13 +4650,23 @@ Escalas GMNL ${year}`;
                                   </div>
                                   <div className="min-w-0 flex-1">
                                     <div className="flex items-center gap-2 flex-wrap">
-                                      <h4 className="font-bold text-gray-800 dark:text-zinc-100 text-sm truncate max-w-full">{displayDescription}</h4>
+                                      <h4
+                                        onClick={() => groupSummary && togglePurchaseDetails(t.id)}
+                                        className={cn("font-bold text-gray-800 dark:text-zinc-100 text-sm truncate max-w-full", groupSummary ? "cursor-pointer hover:text-indigo-600 dark:hover:text-indigo-400" : "")}
+                                      >
+                                        {displayDescription}
+                                      </h4>
                                       {isLongDescription && (
                                         <button onClick={() => toggleTransaction(t.id)} className="text-indigo-600 dark:text-indigo-400 hover:text-indigo-800 dark:hover:text-indigo-300 shrink-0">
                                           {isExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
                                         </button>
                                       )}
-                                      {t.is_installment && (
+                                      {isComposite && groupSummary && (
+                                        <span className="text-[10px] font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-500/15 px-2 py-0.5 rounded-full shrink-0">
+                                          Compra dividida ({groupSummary.paymentParts.length} formas)
+                                        </span>
+                                      )}
+                                      {!isComposite && t.is_installment && (
                                         <span className="text-[10px] font-bold text-blue-600 dark:text-blue-300 bg-blue-50 dark:bg-blue-500/15 px-2 py-0.5 rounded-full shrink-0">
                                           Parcela {t.installment_number}/{t.total_installments}
                                         </span>
@@ -4242,12 +4681,11 @@ Escalas GMNL ${year}`;
                                               ? "bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300"
                                               : "bg-gray-100 dark:bg-white/[0.08] text-gray-600 dark:text-zinc-300"
                                           )}
-                                          title={`Situação consolidada da compra (${groupSummary.paidCount}/${groupSummary.totalInstallments} parcelas pagas)`}
                                         >
                                           {groupSummary.consolidatedStatus === 'quitada'
                                             ? 'Compra Quitada'
                                             : groupSummary.consolidatedStatus === 'parcial'
-                                            ? `Compra Parcial (${groupSummary.paidCount}/${groupSummary.totalInstallments})`
+                                            ? `Parcial (${groupSummary.paidCount}/${groupSummary.siblings.length})`
                                             : 'Compra Pendente'}
                                         </span>
                                       )}
@@ -4263,17 +4701,27 @@ Escalas GMNL ${year}`;
                                       )}
                                     </div>
                                     <p className="text-[11px] text-gray-500 dark:text-zinc-400 font-medium mt-0.5 truncate">
-                                      {category?.name || 'Sem Categoria'} • {account?.name || 'Sem Conta'} • Compra: {formatDateString(t.date)}{t.due_date ? ` • Venc: ${formatDateString(t.due_date)}` : ''}
+                                      {category?.name || 'Sem Categoria'} • {isComposite ? compositePaymentSummary : (account?.name || 'Sem Conta')} • Compra: {formatDateString(t.date)}{!isComposite && t.due_date ? ` • Venc: ${formatDateString(t.due_date)}` : ''}
                                     </p>
-                                    {!matchedRespSplit && isPartiallyPaid && (
+                                    {!matchedRespSplit && !isComposite && isPartiallyPaid && (
                                       <p className="text-[10px] font-semibold text-blue-600 dark:text-blue-400 mt-0.5 tabular-nums">
                                         Abatido: R$ {txPaid.toLocaleString('pt-BR', { minimumFractionDigits: 2 })} • Em aberto: R$ {txPending.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
                                       </p>
                                     )}
                                     {matchedRespSplit && (
                                       <p className="text-[10px] font-semibold text-indigo-600 dark:text-indigo-400 mt-0.5 tabular-nums">
-                                        Parte de {matchedRespSplit.name} (Total parcela: R$ {Number(t.amount).toLocaleString('pt-BR', { minimumFractionDigits: 2 })})
+                                        Parte de {matchedRespSplit.name} (Total: R$ {Number(t.amount).toLocaleString('pt-BR', { minimumFractionDigits: 2 })})
                                       </p>
+                                    )}
+                                    {groupSummary && (
+                                      <button
+                                        type="button"
+                                        onClick={() => togglePurchaseDetails(t.id)}
+                                        className="mt-1.5 inline-flex items-center gap-1 text-[11px] font-bold text-indigo-600 dark:text-indigo-400 hover:text-indigo-800 dark:hover:text-indigo-300 cursor-pointer"
+                                      >
+                                        {isDetailsOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                                        <span>{isDetailsOpen ? 'Ocultar detalhamento' : 'Ver detalhamento da compra'}</span>
+                                      </button>
                                     )}
                                   </div>
                                 </div>
@@ -4282,27 +4730,39 @@ Escalas GMNL ${year}`;
                                     {t.type === 'receita' ? '+' : '-'} R$ {Number(displayValue).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
                                   </p>
                                   <div className="flex items-center justify-end gap-2 sm:mt-1">
-                                    <button
-                                      onClick={() => {
-                                        if (matchedRespSplit && matchedRespSplitIdx >= 0) {
-                                          handleToggleSplitStatus(t, matchedRespSplitIdx);
-                                        } else {
-                                          handleToggleSingleInstallmentStatus(t);
-                                        }
-                                      }}
-                                      className="cursor-pointer"
-                                      title={matchedRespSplit ? `Alternar pagamento de ${matchedRespSplit.name}` : "Alternar status desta parcela/lançamento"}
-                                    >
-                                      <FinancialStatusBadge status={rowStatus} />
-                                    </button>
+                                    {isComposite ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => togglePurchaseDetails(t.id)}
+                                        className="cursor-pointer"
+                                        title="Clique para ver e gerenciar pagamentos desta compra"
+                                      >
+                                        <FinancialStatusBadge status={rowStatus} />
+                                      </button>
+                                    ) : (
+                                      <button
+                                        onClick={() => {
+                                          if (matchedRespSplit && matchedRespSplitIdx >= 0) {
+                                            handleToggleSplitStatus(t, matchedRespSplitIdx);
+                                          } else {
+                                            handleToggleSingleInstallmentStatus(t);
+                                          }
+                                        }}
+                                        className="cursor-pointer"
+                                        title={matchedRespSplit ? `Alternar pagamento de ${matchedRespSplit.name}` : "Alternar status desta parcela/lançamento"}
+                                      >
+                                        <FinancialStatusBadge status={rowStatus} />
+                                      </button>
+                                    )}
                                     <div className="flex gap-1 md:opacity-0 md:group-hover:opacity-100 transition-opacity">
                                       <button onClick={() => openEditFinTransaction(t)} className="p-1.5 text-gray-400 dark:text-zinc-500 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-500/15 rounded-lg transition-colors" title="Editar"><Edit2 size={15} /></button>
-                                      <button onClick={() => handleDeleteFinTransaction(t.id)} className="p-1.5 text-gray-400 dark:text-zinc-500 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/15 rounded-lg transition-colors" title="Excluir"><Trash2 size={15} /></button>
+                                      <button onClick={() => handleDeleteFinTransaction(t)} className="p-1.5 text-gray-400 dark:text-zinc-500 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/15 rounded-lg transition-colors" title="Excluir"><Trash2 size={15} /></button>
                                     </div>
                                   </div>
                                 </div>
                               </div>
-                            {parsedSplits.length > 0 && (
+                            {isDetailsOpen && groupSummary && renderPurchaseDetailsPanel(groupSummary)}
+                            {!isDetailsOpen && parsedSplits.length > 0 && (
                               <div className="px-4 pb-3 pt-2 bg-gray-50/50 dark:bg-white/[0.03] border-t border-gray-50 dark:border-white/[0.06] flex flex-wrap gap-2">
                                 {parsedSplits.map((s, i) => (
                                   <button 
@@ -4779,7 +5239,8 @@ Escalas GMNL ${year}`;
                                   : -1;
                                 const personSplit = personSplitIdx >= 0 ? parsedSplits[personSplitIdx] : null;
                                 const { paid: txPaid, pending: txPending, isPartiallyPaid } = getTransactionPaidAndPending(t);
-                                const groupSummary = t.is_installment && Number(t.total_installments || 1) > 1
+                                const isCompChild = isCompositeChildTransaction(t);
+                                const groupSummary = isCompChild || (t.is_installment && Number(t.total_installments || 1) > 1)
                                   ? purchaseGroupSummaryMap.get(Number(t.id))
                                   : undefined;
 
@@ -4805,6 +5266,11 @@ Escalas GMNL ${year}`;
                                                 {t.installment_number}/{t.total_installments}
                                               </span>
                                             )}
+                                            {isCompChild && groupSummary && (
+                                              <span className="bg-purple-50 dark:bg-purple-500/15 text-purple-700 dark:text-purple-300 px-1.5 py-0.5 rounded text-[10px] font-bold flex-shrink-0">
+                                                Compra dividida (Total R$ {groupSummary.totalAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })})
+                                              </span>
+                                            )}
                                             {groupSummary && (
                                               <span className={cn(
                                                 "px-1.5 py-0.5 rounded text-[10px] font-bold flex-shrink-0",
@@ -4817,7 +5283,7 @@ Escalas GMNL ${year}`;
                                                 {groupSummary.consolidatedStatus === 'quitada'
                                                   ? 'Quitada'
                                                   : groupSummary.consolidatedStatus === 'parcial'
-                                                  ? `Parcial (${groupSummary.paidCount}/${groupSummary.totalInstallments})`
+                                                  ? `Parcial (${groupSummary.paidCount}/${groupSummary.siblings.length})`
                                                   : 'Pendente'}
                                               </span>
                                             )}
@@ -4909,14 +5375,16 @@ Escalas GMNL ${year}`;
 
           {activeTab === 'fin_transactions' && (
             <motion.div key="fin_transactions" initial={{ opacity: 0, y: 10, scale: 0.98 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: -10, scale: 0.98 }} transition={{ duration: 0.15, ease: "easeOut" }} className="space-y-6">
-              <Card title={editingFinTransaction ? (editingPurchaseGroup ? "Editar Compra Parcelada" : "Editar Lançamento") : "Novo Lançamento"} icon={editingFinTransaction ? Edit2 : Plus}>
+              <Card title={editingFinTransaction ? (editingPurchaseGroup?.isCompositePurchase ? "Editar Compra Dividida" : editingPurchaseGroup ? "Editar Compra Parcelada" : "Editar Lançamento") : "Novo Lançamento"} icon={editingFinTransaction ? Edit2 : Plus}>
                 {editingFinTransaction && (
                   <div className="mb-4 p-3.5 bg-amber-50 dark:bg-amber-500/15 border border-amber-200 dark:border-amber-500/30 rounded-xl space-y-3 text-xs">
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2 min-w-0">
                         <AlertCircle size={16} className="text-amber-600 dark:text-amber-400 shrink-0" />
                         <span className="font-bold text-amber-900 dark:text-amber-200 truncate">
-                          {editingPurchaseGroup
+                          {editingPurchaseGroup?.isCompositePurchase
+                            ? `Editando compra dividida "${editingPurchaseGroup.anchor.description}" (${editingPurchaseGroup.paymentParts.length} formas de pagamento)`
+                            : editingPurchaseGroup
                             ? `Editando compra parcelada "${editingPurchaseGroup.anchor.description}" (aberta pela parcela ${editingFinTransaction.installment_number || 1}/${editingPurchaseGroup.totalInstallments})`
                             : `Editando lançamento #${editingFinTransaction.id}: "${editingFinTransaction.description}"`}
                         </span>
@@ -4925,6 +5393,7 @@ Escalas GMNL ${year}`;
                         onClick={() => {
                           setEditingFinTransaction(null);
                           setEditingPurchaseGroup(null);
+                          setInlineNewRespPrompt(null);
                           setFinTransactionForm(createEmptyFinTxForm());
                         }}
                         className="text-xs font-bold text-amber-800 dark:text-amber-300 hover:text-amber-950 dark:hover:text-amber-100 underline cursor-pointer shrink-0 ml-2"
@@ -4941,7 +5410,7 @@ Escalas GMNL ${year}`;
                               Total Original: <strong>R$ {(editingPurchaseGroup.totalAmount ?? 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</strong>
                             </span>
                             <span>
-                              Parcelas Pagas: <strong>{editingPurchaseGroup.paidCount}/{editingPurchaseGroup.totalInstallments}</strong>
+                              Pagamentos/Parcelas Pagas: <strong>{editingPurchaseGroup.paidCount}/{editingPurchaseGroup.siblings.length}</strong>
                             </span>
                             <span>
                               Em Aberto: <strong>R$ {(editingPurchaseGroup.pendingAmount ?? 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</strong>
@@ -4958,46 +5427,51 @@ Escalas GMNL ${year}`;
                             {editingPurchaseGroup.consolidatedStatus === 'quitada'
                               ? 'Quitada'
                               : editingPurchaseGroup.consolidatedStatus === 'parcial'
-                              ? `Parcial (${editingPurchaseGroup.paidCount}/${editingPurchaseGroup.totalInstallments} pagas)`
+                              ? `Parcial (${editingPurchaseGroup.paidCount}/${editingPurchaseGroup.siblings.length})`
                               : 'Pendente'}
                           </span>
                         </div>
                         <p className="text-[11px] text-amber-800/90 dark:text-amber-200/80">
-                          Os campos abaixo exibem o <strong>valor total da compra</strong> e a soma total da divisão por pessoa. Ao alterar o valor ou o número de parcelas, as parcelas já pagas têm o seu status preservado.
+                          Os campos abaixo exibem o <strong>valor total da compra</strong>, todas as formas de pagamento e responsáveis. Parcelas já pagas preservam seu status.
                         </p>
                         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5 max-h-36 overflow-y-auto pr-1">
-                          {editingPurchaseGroup.siblings.map((sib) => (
-                            <div
-                              key={sib.id}
-                              className={cn(
-                                "flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border text-[11px] tabular-nums",
-                                sib.status === 'pago'
-                                  ? "bg-emerald-50/90 dark:bg-emerald-500/15 border-emerald-200 dark:border-emerald-500/30 text-emerald-800 dark:text-emerald-200"
-                                  : "bg-white/90 dark:bg-zinc-900/80 border-amber-200/70 dark:border-white/[0.08] text-gray-700 dark:text-zinc-200"
-                              )}
-                            >
-                              <div className="min-w-0 truncate">
-                                <span className="font-bold">{sib.installment_number}/{sib.total_installments}</span>
-                                <span className="mx-1 opacity-50">•</span>
-                                <span>{formatDateString(sib.due_date || sib.date)}</span>
-                                <span className="mx-1 opacity-50">•</span>
-                                <span className="font-semibold">R$ {Number(sib.amount).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</span>
-                              </div>
-                              <button
-                                type="button"
-                                onClick={() => handleToggleSingleInstallmentStatus(sib)}
+                          {editingPurchaseGroup.siblings.map((sib) => {
+                            const sAcc = finAccounts.find((a) => a.id === Number(sib.account_id));
+                            return (
+                              <div
+                                key={sib.id}
                                 className={cn(
-                                  "px-2 py-0.5 rounded font-bold text-[10px] shrink-0 cursor-pointer transition-colors",
+                                  "flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border text-[11px] tabular-nums",
                                   sib.status === 'pago'
-                                    ? "bg-emerald-600 text-white hover:bg-emerald-700"
-                                    : "bg-gray-200 dark:bg-white/[0.1] text-gray-700 dark:text-zinc-200 hover:bg-emerald-600 hover:text-white"
+                                    ? "bg-emerald-50/90 dark:bg-emerald-500/15 border-emerald-200 dark:border-emerald-500/30 text-emerald-800 dark:text-emerald-200"
+                                    : "bg-white/90 dark:bg-zinc-900/80 border-amber-200/70 dark:border-white/[0.08] text-gray-700 dark:text-zinc-200"
                                 )}
-                                title="Alternar pagamento apenas desta parcela"
                               >
-                                {sib.status === 'pago' ? 'Paga' : 'Pagar'}
-                              </button>
-                            </div>
-                          ))}
+                                <div className="min-w-0 truncate">
+                                  <span className="font-bold">
+                                    {sib.is_installment ? `${sib.installment_number}/${sib.total_installments}` : (sAcc?.name || 'À vista')}
+                                  </span>
+                                  <span className="mx-1 opacity-50">•</span>
+                                  <span>{formatDateString(sib.due_date || sib.date)}</span>
+                                  <span className="mx-1 opacity-50">•</span>
+                                  <span className="font-semibold">R$ {Number(sib.amount).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</span>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleSingleInstallmentStatus(sib)}
+                                  className={cn(
+                                    "px-2 py-0.5 rounded font-bold text-[10px] shrink-0 cursor-pointer transition-colors",
+                                    sib.status === 'pago'
+                                      ? "bg-emerald-600 text-white hover:bg-emerald-700"
+                                      : "bg-gray-200 dark:bg-white/[0.1] text-gray-700 dark:text-zinc-200 hover:bg-emerald-600 hover:text-white"
+                                  )}
+                                  title="Alternar pagamento apenas desta parcela/item"
+                                >
+                                  {sib.status === 'pago' ? 'Pago' : 'Pagar'}
+                                </button>
+                              </div>
+                            );
+                          })}
                         </div>
                       </div>
                     )}
@@ -5009,6 +5483,7 @@ Escalas GMNL ${year}`;
                   const discountVal = round2(Number(finTransactionForm.discount) || 0);
                   const netVal = round2(Math.max(0, grossVal - discountVal));
                   const isTransfer = !editingFinTransaction && finTransactionForm.is_transfer;
+                  const isExpenseSplitFlow = !isTransfer && (finTransactionForm.type === 'despesa' || Boolean(editingPurchaseGroup?.isCompositePurchase));
                   const isNewInstallment = !editingFinTransaction && !isTransfer && finTransactionForm.is_installment;
                   const instCountPreview = finTransactionForm.is_installment
                     ? Math.max(2, Math.floor(Number(finTransactionForm.total_installments) || 2))
@@ -5017,7 +5492,86 @@ Escalas GMNL ${year}`;
                     ? distributeInstallmentsCents(netVal, instCountPreview)
                     : [];
                   const liquidAccounts = finAccounts.filter(a => a.type !== 'credito');
-                  const splitsSum = round2(finTransactionForm.splits.reduce((sum, s) => sum + (Number(s.amount) || 0), 0));
+                  const creditAccounts = finAccounts.filter(a => a.type === 'credito');
+
+                  // Compute normalized parts & responsibles for real-time validation
+                  const effectivePartsForCheck = finTransactionForm.payment_parts.map((p, idx) => {
+                    const amt = finTransactionForm.payment_parts.length === 1 && !p.amountTouched
+                      ? netVal
+                      : round2(Number(p.amount) || 0);
+                    return {
+                      part_id: p.part_id || `part_${idx + 1}`,
+                      payment_method: p.payment_method,
+                      account_id: p.account_id ? Number(p.account_id) : null,
+                      amount: amt,
+                      installments: Math.max(1, Math.floor(Number(p.installments) || 1)),
+                      status: p.status,
+                    };
+                  });
+
+                  const effectiveRespsForCheck = finTransactionForm.splits.map((s) => ({
+                    ...s,
+                    amount: Number(s.amount || 0),
+                  }));
+
+                  const divisionCheck = isExpenseSplitFlow
+                    ? validatePurchaseDivisions({
+                        netAmount: netVal,
+                        responsibles: effectiveRespsForCheck,
+                        paymentParts: effectivePartsForCheck,
+                        requirePayments: true,
+                      })
+                    : validatePurchaseDivisions({
+                        netAmount: netVal,
+                        responsibles: effectiveRespsForCheck,
+                        requirePayments: false,
+                      });
+
+                  const splitsSum = divisionCheck.responsiblesSum;
+                  const paymentsSum = divisionCheck.paymentsSum;
+                  const paymentsRemaining = divisionCheck.paymentsRemaining;
+                  const responsiblesRemaining = divisionCheck.responsiblesRemaining;
+                  const pctSum = round2(
+                    finTransactionForm.splits.reduce((s, sp) => s + (Number(sp.percentage) || 0), 0)
+                  );
+
+                  const applySplitsInPercentMode = (
+                    rawSplits: FinancialTransactionSplit[],
+                    targetNet: number
+                  ): FinancialTransactionSplit[] => {
+                    if (rawSplits.length === 0) return [];
+                    const pcts = rawSplits.map((s) => Math.max(0, Number(s.percentage ?? 0)));
+                    const amts = distributeByPercentagesCents(targetNet, pcts);
+                    return rawSplits.map((s, idx) => ({
+                      ...s,
+                      allocation_mode: 'percent' as const,
+                      percentage: pcts[idx],
+                      amount: amts[idx],
+                    }));
+                  };
+
+                  const handleAmountOrDiscountChange = (nextGrossStr: string, nextDiscountStr: string) => {
+                    const g = round2(Number(nextGrossStr) || 0);
+                    const d = round2(Number(nextDiscountStr) || 0);
+                    const nextNet = round2(Math.max(0, g - d));
+                    setFinTransactionForm((prev) => {
+                      const nextParts =
+                        prev.payment_parts.length === 1 && !prev.payment_parts[0].amountTouched
+                          ? [{ ...prev.payment_parts[0], amount: nextNet > 0 ? nextNet.toFixed(2) : '' }]
+                          : prev.payment_parts;
+                      const nextSplits =
+                        prev.responsibleMode === 'percent' && prev.splits.length > 0
+                          ? applySplitsInPercentMode(prev.splits, nextNet)
+                          : prev.splits;
+                      return {
+                        ...prev,
+                        amount: nextGrossStr,
+                        discount: nextDiscountStr,
+                        payment_parts: nextParts,
+                        splits: nextSplits,
+                      };
+                    });
+                  };
 
                   return (
                     <>
@@ -5041,27 +5595,29 @@ Escalas GMNL ${year}`;
                         ) : (
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                             <Input 
-                              label={finTransactionForm.is_installment ? "Valor Bruto Total (R$)" : "Valor Bruto (R$)"}
+                              label="Valor Bruto Total (R$)"
                               noMargin
                               type="number" 
                               step="0.01"
+                              min="0"
                               value={finTransactionForm.amount} 
-                              onChange={(e: any) => setFinTransactionForm({ ...finTransactionForm, amount: e.target.value })} 
+                              onChange={(e: any) => handleAmountOrDiscountChange(e.target.value, finTransactionForm.discount)} 
                             />
                             <Input 
-                              label={finTransactionForm.is_installment ? "Desconto Total (R$)" : "Desconto (R$)"}
+                              label="Desconto Total (R$)"
                               noMargin
                               type="number" 
                               step="0.01"
+                              min="0"
                               placeholder="0.00"
                               value={finTransactionForm.discount} 
-                              onChange={(e: any) => setFinTransactionForm({ ...finTransactionForm, discount: e.target.value })} 
+                              onChange={(e: any) => handleAmountOrDiscountChange(finTransactionForm.amount, e.target.value)} 
                             />
                           </div>
                         )}
                         {!isTransfer && discountVal > 0 && (
                           <div className="md:col-span-2 p-2.5 bg-emerald-50 dark:bg-emerald-500/15 border border-emerald-200 dark:border-emerald-500/30 rounded-xl flex items-center justify-between text-xs">
-                            <span className="font-semibold text-emerald-800 dark:text-emerald-200">Valor Líquido com Desconto:</span>
+                            <span className="font-semibold text-emerald-800 dark:text-emerald-200">Valor Líquido da Compra (base para divisão):</span>
                             <span className="font-bold text-emerald-700 dark:text-emerald-300 text-sm tabular-nums">
                               R$ {netVal.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
                             </span>
@@ -5089,6 +5645,7 @@ Escalas GMNL ${year}`;
                                   ...finTransactionForm,
                                   is_transfer: false,
                                   type: val,
+                                  category_id: '',
                                   to_account_id: '',
                                 });
                               }
@@ -5146,45 +5703,36 @@ Escalas GMNL ${year}`;
                                 ))}
                               </select>
                             </div>
-                            <div className="w-full">
-                              <label className="block text-xs font-medium text-[#86868b] dark:text-zinc-400 tracking-tight mb-1.5 ml-0.5">Conta ou Cartão</label>
-                              <select
-                                className="w-full h-[42px] px-3.5 py-2.5 bg-[#f5f5f7] dark:bg-zinc-900 border border-black/[0.08] dark:border-white/[0.08] rounded-xl text-xs sm:text-sm font-medium text-[#1d1d1f] dark:text-[#f5f5f7] focus:outline-none focus:ring-2 focus:ring-[#0071e3]/20 focus:border-[#0071e3] focus:bg-white dark:focus:bg-zinc-800 transition-all cursor-pointer"
-                                value={finTransactionForm.account_id}
-                                onChange={(e: any) => setFinTransactionForm({ ...finTransactionForm, account_id: e.target.value })}
-                              >
-                                <option value="">Selecione...</option>
-                                {finAccounts.map(a => (
-                                  <option key={a.id} value={a.id}>{a.name}{a.type === 'credito' ? ' (Crédito)' : ''}</option>
-                                ))}
-                              </select>
-                            </div>
+                            {!isExpenseSplitFlow && (
+                              <div className="w-full">
+                                <label className="block text-xs font-medium text-[#86868b] dark:text-zinc-400 tracking-tight mb-1.5 ml-0.5">Conta ou Cartão</label>
+                                <select
+                                  className="w-full h-[42px] px-3.5 py-2.5 bg-[#f5f5f7] dark:bg-zinc-900 border border-black/[0.08] dark:border-white/[0.08] rounded-xl text-xs sm:text-sm font-medium text-[#1d1d1f] dark:text-[#f5f5f7] focus:outline-none focus:ring-2 focus:ring-[#0071e3]/20 focus:border-[#0071e3] focus:bg-white dark:focus:bg-zinc-800 transition-all cursor-pointer"
+                                  value={finTransactionForm.account_id}
+                                  onChange={(e: any) => setFinTransactionForm({ ...finTransactionForm, account_id: e.target.value })}
+                                >
+                                  <option value="">Selecione...</option>
+                                  {finAccounts.map(a => (
+                                    <option key={a.id} value={a.id}>{a.name}{a.type === 'credito' ? ' (Crédito)' : ''}</option>
+                                  ))}
+                                </select>
+                              </div>
+                            )}
                           </>
                         )}
 
                         <div className="w-full">
                           <Input 
-                            label={finTransactionForm.is_installment ? "Data da Compra" : "Data"}
+                            label={isExpenseSplitFlow || finTransactionForm.is_installment ? "Data da Compra" : "Data"}
                             noMargin
                             className="h-[42px]"
                             type="date" 
                             value={finTransactionForm.date} 
                             onChange={(e: any) => setFinTransactionForm({ ...finTransactionForm, date: e.target.value })} 
                           />
-                          {(() => {
-                            const selectedAcc = finAccounts.find(a => String(a.id) === String(finTransactionForm.account_id));
-                            if (selectedAcc && isCardDueOnPurchaseDate(selectedAcc)) {
-                              return (
-                                <p className="text-[11px] text-indigo-600 dark:text-indigo-400 mt-1 ml-0.5 font-medium">
-                                  Cartão configurado para vencer na data da compra.
-                                </p>
-                              );
-                            }
-                            return null;
-                          })()}
                         </div>
 
-                        {(!editingPurchaseGroup) && (
+                        {!isExpenseSplitFlow && !editingPurchaseGroup && (
                           <div className="w-full">
                             <label className="block text-xs font-medium text-[#86868b] dark:text-zinc-400 tracking-tight mb-1.5 ml-0.5">Status</label>
                             <select
@@ -5196,18 +5744,737 @@ Escalas GMNL ${year}`;
                               {!isNewInstallment && <option value="pago">Pago / Recebido</option>}
                               <option value="pendente">Pendente</option>
                             </select>
-                            {isNewInstallment && (
-                              <p className="text-[11px] text-amber-600 dark:text-amber-400 mt-1 ml-0.5 font-medium">
-                                Compras parceladas iniciam automaticamente como Pendentes.
-                              </p>
-                            )}
                           </div>
                         )}
                       </div>
 
-                      {!isTransfer && (
+                      {!isTransfer && isExpenseSplitFlow && (
+                        <div className="mt-5 p-4 sm:p-5 bg-[#f5f5f7]/70 dark:bg-white/[0.03] rounded-2xl border border-black/[0.07] dark:border-white/[0.08] space-y-5">
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-black/[0.06] dark:border-white/[0.07]">
+                            <div className="flex items-center gap-2.5">
+                              <div className="w-8 h-8 rounded-xl bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 flex items-center justify-center shrink-0">
+                                <Layers size={16} />
+                              </div>
+                              <div>
+                                <h4 className="text-sm font-bold text-[#1d1d1f] dark:text-[#f5f5f7] tracking-tight">Divisão da compra</h4>
+                                <p className="text-[11px] text-[#86868b] dark:text-zinc-400">
+                                  Configure formas de pagamento, cartões, parcelamentos e responsáveis independentemente.
+                                </p>
+                              </div>
+                            </div>
+                            <div className="text-xs font-bold tabular-nums text-[#1d1d1f] dark:text-zinc-200 bg-white dark:bg-zinc-900 px-3 py-1.5 rounded-xl border border-black/[0.06] dark:border-white/[0.08] self-start sm:self-auto">
+                              Total líquido: R$ {netVal.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                            </div>
+                          </div>
+
+                          {/* BLOCO 1: FORMAS DE PAGAMENTO */}
+                          <div className="space-y-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2">
+                                <CreditCard size={15} className="text-[#0071e3] dark:text-blue-400" />
+                                <span className="text-xs font-bold uppercase tracking-wider text-gray-700 dark:text-zinc-200">
+                                  Formas de Pagamento
+                                </span>
+                                <span
+                                  className={cn(
+                                    "text-[11px] font-bold px-2.5 py-0.5 rounded-full tabular-nums",
+                                    Math.abs(paymentsRemaining) <= 0.005 && netVal > 0
+                                      ? "bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                      : paymentsRemaining < -0.005
+                                      ? "bg-red-50 dark:bg-red-500/15 text-red-700 dark:text-red-300"
+                                      : "bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                                  )}
+                                >
+                                  {Math.abs(paymentsRemaining) <= 0.005 && netVal > 0
+                                    ? '100% alocado ✓'
+                                    : paymentsRemaining > 0
+                                    ? `Falta R$ ${paymentsRemaining.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`
+                                    : `Excede R$ ${Math.abs(paymentsRemaining).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`}
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const rem = Math.max(0, round2(netVal - paymentsSum));
+                                  setFinTransactionForm((prev) => {
+                                    const updated = prev.payment_parts.map((pt, idx) =>
+                                      idx === 0 && !pt.amountTouched && prev.payment_parts.length === 1
+                                        ? { ...pt, amount: netVal > 0 ? netVal.toFixed(2) : pt.amount, amountTouched: true }
+                                        : pt
+                                    );
+                                    const currentSum = updated.reduce((s, p) => s + (Number(p.amount) || 0), 0);
+                                    const restVal = Math.max(0, round2(netVal - currentSum));
+                                    return {
+                                      ...prev,
+                                      payment_parts: [
+                                        ...updated,
+                                        {
+                                          part_id: `part_${Date.now()}_${prev.payment_parts.length + 1}`,
+                                          payment_method: creditAccounts.length > 0 ? 'credito' : 'pix',
+                                          account_id: creditAccounts[0]?.id ? String(creditAccounts[0].id) : '',
+                                          amount: restVal > 0 ? restVal.toFixed(2) : (rem > 0 ? rem.toFixed(2) : ''),
+                                          amountTouched: true,
+                                          installments: '1',
+                                          status: creditAccounts.length > 0 ? 'pendente' : 'pago',
+                                        },
+                                      ],
+                                    };
+                                  });
+                                }}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white dark:bg-zinc-900 border border-black/[0.08] dark:border-white/[0.1] text-xs font-bold text-[#0071e3] dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-500/10 transition-colors cursor-pointer"
+                              >
+                                <Plus size={14} />
+                                <span>Adicionar Forma</span>
+                              </button>
+                            </div>
+
+                            {/* Allocation Progress Bar */}
+                            {netVal > 0 && (
+                              <div className="w-full h-1.5 bg-gray-200 dark:bg-zinc-800 rounded-full overflow-hidden">
+                                <div
+                                  className={cn(
+                                    "h-full transition-all duration-200 rounded-full",
+                                    paymentsRemaining < -0.005
+                                      ? "bg-red-500"
+                                      : Math.abs(paymentsRemaining) <= 0.005
+                                      ? "bg-emerald-500"
+                                      : "bg-amber-500"
+                                  )}
+                                  style={{ width: `${Math.min(100, Math.max(0, (paymentsSum / netVal) * 100))}%` }}
+                                />
+                              </div>
+                            )}
+
+                            <div className="space-y-2.5">
+                              {finTransactionForm.payment_parts.map((part, pIndex) => {
+                                const matchingAccounts =
+                                  part.payment_method === 'credito'
+                                    ? creditAccounts
+                                    : part.payment_method === 'dinheiro'
+                                    ? (finAccounts.filter((a) => a.type === 'dinheiro').length > 0
+                                        ? finAccounts.filter((a) => a.type === 'dinheiro')
+                                        : liquidAccounts)
+                                    : liquidAccounts;
+                                const selectedPartAcc = finAccounts.find((a) => String(a.id) === String(part.account_id));
+                                const isCreditPart = part.payment_method === 'credito' || selectedPartAcc?.type === 'credito';
+                                const partNumericAmt = finTransactionForm.payment_parts.length === 1 && !part.amountTouched
+                                  ? netVal
+                                  : round2(Number(part.amount) || 0);
+                                const partInstCount = isCreditPart ? Math.max(1, Math.floor(Number(part.installments) || 1)) : 1;
+                                const partInstPreview = isCreditPart && partNumericAmt > 0 && partInstCount > 1
+                                  ? distributeInstallmentsCents(partNumericAmt, partInstCount)
+                                  : [];
+                                const firstDuePreview =
+                                  isCreditPart && selectedPartAcc
+                                    ? isCardDueOnPurchaseDate(selectedPartAcc)
+                                      ? finTransactionForm.date
+                                      : selectedPartAcc.closing_day && selectedPartAcc.due_day
+                                      ? calculateCreditCardInvoiceDates(
+                                          finTransactionForm.date,
+                                          Number(selectedPartAcc.closing_day),
+                                          Number(selectedPartAcc.due_day),
+                                          0
+                                        ).dueDateStr
+                                      : finTransactionForm.date
+                                    : '';
+
+                                const otherPartsSum = round2(
+                                  effectivePartsForCheck.reduce((s, op, oIdx) => (oIdx === pIndex ? s : s + op.amount), 0)
+                                );
+                                const restForThisPart = round2(Math.max(0, netVal - otherPartsSum));
+
+                                return (
+                                  <div
+                                    key={part.part_id || pIndex}
+                                    className="p-3 sm:p-3.5 rounded-2xl bg-white dark:bg-[#1c1c1e] border border-black/[0.06] dark:border-white/[0.08] shadow-xs space-y-2.5"
+                                  >
+                                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                                      <div className="sm:col-span-3">
+                                        <label className="block text-[10px] font-bold text-gray-400 dark:text-zinc-400 uppercase tracking-wider mb-1 ml-0.5">
+                                          Forma
+                                        </label>
+                                        <select
+                                          className="w-full h-[40px] px-3 bg-[#f5f5f7] dark:bg-zinc-900 border border-black/[0.08] dark:border-white/[0.08] rounded-xl text-xs font-semibold text-gray-800 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-[#0071e3]/20 focus:border-[#0071e3] cursor-pointer"
+                                          value={part.payment_method}
+                                          onChange={(e) => {
+                                            const nextMethod = e.target.value as PaymentMethodType;
+                                            const nextPool =
+                                              nextMethod === 'credito'
+                                                ? creditAccounts
+                                                : nextMethod === 'dinheiro'
+                                                ? (finAccounts.filter((a) => a.type === 'dinheiro').length > 0
+                                                    ? finAccounts.filter((a) => a.type === 'dinheiro')
+                                                    : liquidAccounts)
+                                                : liquidAccounts;
+                                            const keepCurrent = nextPool.some((a) => String(a.id) === String(part.account_id));
+                                            setFinTransactionForm((prev) => {
+                                              const nextParts = [...prev.payment_parts];
+                                              nextParts[pIndex] = {
+                                                ...nextParts[pIndex],
+                                                payment_method: nextMethod,
+                                                account_id: keepCurrent
+                                                  ? nextParts[pIndex].account_id
+                                                  : nextPool[0]?.id
+                                                  ? String(nextPool[0].id)
+                                                  : '',
+                                                installments: nextMethod === 'credito' ? nextParts[pIndex].installments : '1',
+                                                status: nextMethod === 'credito' || nextMethod === 'boleto' ? 'pendente' : 'pago',
+                                              };
+                                              return { ...prev, payment_parts: nextParts };
+                                            });
+                                          }}
+                                        >
+                                          <option value="pix">PIX</option>
+                                          <option value="dinheiro">Dinheiro</option>
+                                          <option value="debito">Débito / Conta</option>
+                                          <option value="credito">Cartão de Crédito</option>
+                                          <option value="boleto">Boleto</option>
+                                        </select>
+                                      </div>
+
+                                      <div className="sm:col-span-3">
+                                        <label className="block text-[10px] font-bold text-gray-400 dark:text-zinc-400 uppercase tracking-wider mb-1 ml-0.5">
+                                          {isCreditPart ? 'Cartão de Crédito' : 'Conta'}
+                                        </label>
+                                        <select
+                                          className="w-full h-[40px] px-3 bg-[#f5f5f7] dark:bg-zinc-900 border border-black/[0.08] dark:border-white/[0.08] rounded-xl text-xs font-semibold text-gray-800 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-[#0071e3]/20 focus:border-[#0071e3] cursor-pointer"
+                                          value={part.account_id}
+                                          onChange={(e) => {
+                                            const nextAccId = e.target.value;
+                                            const chosenAcc = finAccounts.find((a) => String(a.id) === nextAccId);
+                                            setFinTransactionForm((prev) => {
+                                              const nextParts = [...prev.payment_parts];
+                                              nextParts[pIndex] = {
+                                                ...nextParts[pIndex],
+                                                account_id: nextAccId,
+                                                status: chosenAcc?.type === 'credito' ? 'pendente' : nextParts[pIndex].status,
+                                              };
+                                              return {
+                                                ...prev,
+                                                account_id: pIndex === 0 ? nextAccId : prev.account_id,
+                                                payment_parts: nextParts,
+                                              };
+                                            });
+                                          }}
+                                        >
+                                          <option value="">
+                                            {matchingAccounts.length === 0
+                                              ? (isCreditPart ? 'Nenhum cartão cadastrado' : 'Nenhuma conta cadastrada')
+                                              : 'Selecione...'}
+                                          </option>
+                                          {(matchingAccounts.length > 0 ? matchingAccounts : finAccounts).map((a) => (
+                                            <option key={a.id} value={a.id}>
+                                              {a.name}{a.type === 'credito' ? ' (Crédito)' : ''}
+                                            </option>
+                                          ))}
+                                        </select>
+                                      </div>
+
+                                      <div className="sm:col-span-3">
+                                        <div className="flex items-center justify-between mb-1 ml-0.5">
+                                          <label className="text-[10px] font-bold text-gray-400 dark:text-zinc-400 uppercase tracking-wider">
+                                            Valor (R$)
+                                          </label>
+                                          {netVal > 0 && Math.abs(partNumericAmt - restForThisPart) > 0.01 && restForThisPart > 0 && (
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                setFinTransactionForm((prev) => {
+                                                  const nextParts = [...prev.payment_parts];
+                                                  nextParts[pIndex] = {
+                                                    ...nextParts[pIndex],
+                                                    amount: restForThisPart.toFixed(2),
+                                                    amountTouched: true,
+                                                  };
+                                                  return { ...prev, payment_parts: nextParts };
+                                                });
+                                              }}
+                                              className="text-[10px] font-bold text-[#0071e3] dark:text-blue-400 hover:underline cursor-pointer"
+                                            >
+                                              Usar R$ {restForThisPart.toFixed(2)}
+                                            </button>
+                                          )}
+                                        </div>
+                                        <input
+                                          type="number"
+                                          step="0.01"
+                                          min="0"
+                                          placeholder={netVal > 0 ? netVal.toFixed(2) : '0.00'}
+                                          className="w-full h-[40px] px-3 bg-[#f5f5f7] dark:bg-zinc-900 border border-black/[0.08] dark:border-white/[0.08] rounded-xl text-xs font-bold text-gray-900 dark:text-zinc-100 tabular-nums focus:outline-none focus:ring-2 focus:ring-[#0071e3]/20 focus:border-[#0071e3]"
+                                          value={
+                                            finTransactionForm.payment_parts.length === 1 && !part.amountTouched
+                                              ? (netVal > 0 ? netVal.toString() : '')
+                                              : part.amount
+                                          }
+                                          onChange={(e) => {
+                                            const valStr = e.target.value;
+                                            setFinTransactionForm((prev) => {
+                                              const nextParts = [...prev.payment_parts];
+                                              nextParts[pIndex] = {
+                                                ...nextParts[pIndex],
+                                                amount: valStr,
+                                                amountTouched: true,
+                                              };
+                                              return { ...prev, payment_parts: nextParts };
+                                            });
+                                          }}
+                                        />
+                                      </div>
+
+                                      {isCreditPart ? (
+                                        <div className="sm:col-span-2">
+                                          <label className="block text-[10px] font-bold text-gray-400 dark:text-zinc-400 uppercase tracking-wider mb-1 ml-0.5">
+                                            Parcelas
+                                          </label>
+                                          <select
+                                            className="w-full h-[40px] px-2.5 bg-[#f5f5f7] dark:bg-zinc-900 border border-black/[0.08] dark:border-white/[0.08] rounded-xl text-xs font-bold text-gray-800 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-[#0071e3]/20 focus:border-[#0071e3] cursor-pointer"
+                                            value={part.installments}
+                                            onChange={(e) => {
+                                              const val = e.target.value;
+                                              setFinTransactionForm((prev) => {
+                                                const nextParts = [...prev.payment_parts];
+                                                nextParts[pIndex] = { ...nextParts[pIndex], installments: val };
+                                                return { ...prev, payment_parts: nextParts };
+                                              });
+                                            }}
+                                          >
+                                            {Array.from({ length: 24 }, (_, idx) => idx + 1).map((n) => (
+                                              <option key={n} value={String(n)}>
+                                                {n}x {n === 1 ? '(À vista)' : ''}
+                                              </option>
+                                            ))}
+                                          </select>
+                                        </div>
+                                      ) : (
+                                        <div className="sm:col-span-2">
+                                          <label className="block text-[10px] font-bold text-gray-400 dark:text-zinc-400 uppercase tracking-wider mb-1 ml-0.5">
+                                            Status
+                                          </label>
+                                          <select
+                                            className="w-full h-[40px] px-2 bg-[#f5f5f7] dark:bg-zinc-900 border border-black/[0.08] dark:border-white/[0.08] rounded-xl text-[11px] font-bold text-gray-800 dark:text-zinc-100 cursor-pointer"
+                                            value={part.status}
+                                            onChange={(e) => {
+                                              const st = e.target.value as 'pago' | 'pendente';
+                                              setFinTransactionForm((prev) => {
+                                                const nextParts = [...prev.payment_parts];
+                                                nextParts[pIndex] = { ...nextParts[pIndex], status: st };
+                                                return { ...prev, payment_parts: nextParts };
+                                              });
+                                            }}
+                                          >
+                                            <option value="pago">Pago</option>
+                                            <option value="pendente">Pend.</option>
+                                          </select>
+                                        </div>
+                                      )}
+
+                                      <div className="sm:col-span-1 flex justify-end">
+                                        {finTransactionForm.payment_parts.length > 1 ? (
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              setFinTransactionForm((prev) => ({
+                                                ...prev,
+                                                payment_parts: prev.payment_parts.filter((_, idx) => idx !== pIndex),
+                                              }));
+                                            }}
+                                            className="h-[40px] w-[40px] flex items-center justify-center rounded-xl text-red-500 hover:bg-red-50 dark:hover:bg-red-500/15 transition-colors cursor-pointer"
+                                            title="Remover forma de pagamento"
+                                          >
+                                            <Trash2 size={16} />
+                                          </button>
+                                        ) : (
+                                          <div className="h-[40px] flex items-center justify-center text-[10px] font-bold text-gray-400 dark:text-zinc-500 px-1">
+                                            {isCreditPart ? 'Fatura' : '100%'}
+                                          </div>
+                                        )}
+                                      </div>
+                                    </div>
+
+                                    {isCreditPart && selectedPartAcc && (
+                                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-indigo-600 dark:text-indigo-400 bg-indigo-50/70 dark:bg-indigo-500/10 px-3 py-1.5 rounded-xl tabular-nums">
+                                        <span>
+                                          {isCardDueOnPurchaseDate(selectedPartAcc)
+                                            ? 'Vencimento configurado na data da compra'
+                                            : `Fecha dia ${selectedPartAcc.closing_day || '--'} • 1ª fatura venc. ${firstDuePreview ? formatDateString(firstDuePreview) : '--'}`}
+                                        </span>
+                                        {partInstPreview.length > 1 && (
+                                          <span className="font-bold">
+                                            {partInstCount}x de R$ {partInstPreview[partInstPreview.length - 1].toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                            {partInstPreview[0] !== partInstPreview[partInstPreview.length - 1]
+                                              ? ` (1ª R$ ${partInstPreview[0].toLocaleString('pt-BR', { minimumFractionDigits: 2 })})`
+                                              : ''}
+                                          </span>
+                                        )}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+
+                          {/* BLOCO 2: RESPONSÁVEIS */}
+                          <div className="pt-4 border-t border-black/[0.06] dark:border-white/[0.07] space-y-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <Users size={15} className="text-indigo-600 dark:text-indigo-400" />
+                                <span className="text-xs font-bold uppercase tracking-wider text-gray-700 dark:text-zinc-200">
+                                  Responsáveis (Opcional)
+                                </span>
+                                {finTransactionForm.splits.length > 0 && (
+                                  <span
+                                    className={cn(
+                                      "text-[11px] font-bold px-2.5 py-0.5 rounded-full tabular-nums",
+                                      Math.abs(responsiblesRemaining) <= 0.005 && netVal > 0
+                                        ? "bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                        : responsiblesRemaining < -0.005
+                                        ? "bg-red-50 dark:bg-red-500/15 text-red-700 dark:text-red-300"
+                                        : "bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                                    )}
+                                  >
+                                    {Math.abs(responsiblesRemaining) <= 0.005 && netVal > 0
+                                      ? 'Fechado ✓'
+                                      : responsiblesRemaining > 0
+                                      ? `Falta R$ ${responsiblesRemaining.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`
+                                      : `Excede R$ ${Math.abs(responsiblesRemaining).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`}
+                                    {finTransactionForm.responsibleMode === 'percent' ? ` (${pctSum.toFixed(1)}%)` : ''}
+                                  </span>
+                                )}
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-2">
+                                {finTransactionForm.splits.length > 0 && (
+                                  <>
+                                    <div className="inline-flex rounded-xl bg-white dark:bg-zinc-900 border border-black/[0.08] dark:border-white/[0.1] p-0.5 text-[11px] font-bold">
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setFinTransactionForm((prev) => ({
+                                            ...prev,
+                                            responsibleMode: 'value',
+                                            splits: prev.splits.map((s) => ({ ...s, allocation_mode: 'value' })),
+                                          }));
+                                        }}
+                                        className={cn(
+                                          "px-2.5 py-1 rounded-lg transition-colors cursor-pointer",
+                                          finTransactionForm.responsibleMode === 'value'
+                                            ? "bg-[#1d1d1f] dark:bg-zinc-100 text-white dark:text-zinc-900"
+                                            : "text-gray-500 dark:text-zinc-400"
+                                        )}
+                                      >
+                                        R$
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setFinTransactionForm((prev) => {
+                                            const converted = prev.splits.map((s) => {
+                                              const pct = netVal > 0 ? Number(((Number(s.amount || 0) / netVal) * 100).toFixed(2)) : 0;
+                                              return { ...s, percentage: pct, allocation_mode: 'percent' as const };
+                                            });
+                                            return {
+                                              ...prev,
+                                              responsibleMode: 'percent',
+                                              splits: applySplitsInPercentMode(converted, netVal),
+                                            };
+                                          });
+                                        }}
+                                        className={cn(
+                                          "px-2.5 py-1 rounded-lg transition-colors cursor-pointer",
+                                          finTransactionForm.responsibleMode === 'percent'
+                                            ? "bg-[#1d1d1f] dark:bg-zinc-100 text-white dark:text-zinc-900"
+                                            : "text-gray-500 dark:text-zinc-400"
+                                        )}
+                                      >
+                                        %
+                                      </button>
+                                    </div>
+
+                                    {finTransactionForm.splits.length >= 2 && netVal > 0 && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setFinTransactionForm((prev) => {
+                                            const count = prev.splits.length;
+                                            const equalAmts = distributeInstallmentsCents(netVal, count);
+                                            const equalPct = Number((100 / count).toFixed(2));
+                                            const nextSplits = prev.splits.map((s, idx) => ({
+                                              ...s,
+                                              amount: equalAmts[idx],
+                                              percentage: idx === count - 1 ? Number((100 - equalPct * (count - 1)).toFixed(2)) : equalPct,
+                                              allocation_mode: prev.responsibleMode,
+                                            }));
+                                            return { ...prev, splits: nextSplits };
+                                          });
+                                        }}
+                                        className="px-2.5 py-1.5 rounded-xl bg-white dark:bg-zinc-900 border border-black/[0.08] dark:border-white/[0.1] text-[11px] font-bold text-gray-700 dark:text-zinc-200 hover:bg-gray-50 dark:hover:bg-zinc-800 cursor-pointer"
+                                      >
+                                        Dividir igualmente
+                                      </button>
+                                    )}
+                                  </>
+                                )}
+
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setFinTransactionForm((prev) => {
+                                      const curSum = prev.splits.reduce((s, sp) => s + (Number(sp.amount) || 0), 0);
+                                      const remAmt = Math.max(0, round2(netVal - curSum));
+                                      const curPct = prev.splits.reduce((s, sp) => s + (Number(sp.percentage) || 0), 0);
+                                      const remPct = Math.max(0, Number((100 - curPct).toFixed(2)));
+                                      const nextRow: FinancialTransactionSplit = {
+                                        name: '',
+                                        amount: prev.splits.length === 0 ? netVal : remAmt,
+                                        percentage: prev.splits.length === 0 ? 100 : remPct,
+                                        allocation_mode: prev.responsibleMode,
+                                        status: 'pendente',
+                                      };
+                                      return { ...prev, splits: [...prev.splits, nextRow] };
+                                    });
+                                  }}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white dark:bg-zinc-900 border border-black/[0.08] dark:border-white/[0.1] text-xs font-bold text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-500/10 transition-colors cursor-pointer"
+                                >
+                                  <Plus size={14} />
+                                  <span>Adicionar Responsável</span>
+                                </button>
+                              </div>
+                            </div>
+
+                            {finTransactionForm.splits.length === 0 ? (
+                              <p className="text-[11px] text-gray-500 dark:text-zinc-400 italic">
+                                Nenhum responsável adicionado — a despesa será contabilizada integralmente sem cobrança de terceiros.
+                              </p>
+                            ) : (
+                              <div className="space-y-2.5">
+                                {finTransactionForm.splits.map((split, index) => {
+                                  const otherRespsAmt = round2(
+                                    finTransactionForm.splits.reduce((s, r, rIdx) => (rIdx === index ? s : s + Number(r.amount || 0)), 0)
+                                  );
+                                  const restRespAmt = round2(Math.max(0, netVal - otherRespsAmt));
+                                  const otherRespsPct = round2(
+                                    finTransactionForm.splits.reduce((s, r, rIdx) => (rIdx === index ? s : s + Number(r.percentage || 0)), 0)
+                                  );
+                                  const restRespPct = round2(Math.max(0, 100 - otherRespsPct));
+
+                                  return (
+                                    <div
+                                      key={index}
+                                      className="p-3 rounded-2xl bg-white dark:bg-[#1c1c1e] border border-black/[0.06] dark:border-white/[0.08] shadow-xs space-y-2"
+                                    >
+                                      <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                                        <div className="sm:col-span-5">
+                                          <label className="block text-[10px] font-bold text-gray-400 dark:text-zinc-400 uppercase tracking-wider mb-1 ml-0.5">
+                                            Responsável
+                                          </label>
+                                          <select
+                                            className="w-full h-[40px] px-3 bg-[#f5f5f7] dark:bg-zinc-900 border border-black/[0.08] dark:border-white/[0.08] rounded-xl text-xs font-semibold text-gray-800 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 cursor-pointer"
+                                            value={split.name}
+                                            onChange={(e) => {
+                                              if (e.target.value === 'ADD_NEW') {
+                                                setInlineNewRespPrompt({ index, name: '' });
+                                              } else {
+                                                const newSplits = [...finTransactionForm.splits];
+                                                newSplits[index] = { ...newSplits[index], name: e.target.value };
+                                                setFinTransactionForm({ ...finTransactionForm, splits: newSplits });
+                                              }
+                                            }}
+                                          >
+                                            <option value="">Selecione...</option>
+                                            {finResponsibles.map(r => (
+                                              <option key={r.id} value={r.name}>{r.name}</option>
+                                            ))}
+                                            <option value="ADD_NEW" className="font-bold text-indigo-600">+ Novo responsável...</option>
+                                          </select>
+                                        </div>
+
+                                        <div className="sm:col-span-4">
+                                          <div className="flex items-center justify-between mb-1 ml-0.5">
+                                            <label className="text-[10px] font-bold text-gray-400 dark:text-zinc-400 uppercase tracking-wider">
+                                              {finTransactionForm.responsibleMode === 'percent' ? 'Percentual (%)' : 'Valor (R$)'}
+                                            </label>
+                                            {finTransactionForm.responsibleMode === 'value' && netVal > 0 && Math.abs(Number(split.amount || 0) - restRespAmt) > 0.01 && restRespAmt > 0 && (
+                                              <button
+                                                type="button"
+                                                onClick={() => {
+                                                  const newSplits = [...finTransactionForm.splits];
+                                                  newSplits[index] = { ...newSplits[index], amount: restRespAmt };
+                                                  setFinTransactionForm({ ...finTransactionForm, splits: newSplits });
+                                                }}
+                                                className="text-[10px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                                              >
+                                                Restante (R$ {restRespAmt.toFixed(2)})
+                                              </button>
+                                            )}
+                                            {finTransactionForm.responsibleMode === 'percent' && Math.abs(Number(split.percentage || 0) - restRespPct) > 0.05 && restRespPct > 0 && (
+                                              <button
+                                                type="button"
+                                                onClick={() => {
+                                                  setFinTransactionForm((prev) => {
+                                                    const next = prev.splits.map((sp, i) =>
+                                                      i === index ? { ...sp, percentage: restRespPct } : sp
+                                                    );
+                                                    return { ...prev, splits: applySplitsInPercentMode(next, netVal) };
+                                                  });
+                                                }}
+                                                className="text-[10px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                                              >
+                                                Restante ({restRespPct.toFixed(1)}%)
+                                              </button>
+                                            )}
+                                          </div>
+                                          {finTransactionForm.responsibleMode === 'percent' ? (
+                                            <div className="flex items-center gap-2">
+                                              <input
+                                                type="number"
+                                                step="0.01"
+                                                min="0"
+                                                max="100"
+                                                className="w-full h-[40px] px-3 bg-[#f5f5f7] dark:bg-zinc-900 border border-black/[0.08] dark:border-white/[0.08] rounded-xl text-xs font-bold text-gray-900 dark:text-zinc-100 tabular-nums"
+                                                value={split.percentage ?? ''}
+                                                onChange={(e) => {
+                                                  const pct = Number(e.target.value);
+                                                  setFinTransactionForm((prev) => {
+                                                    const next = prev.splits.map((sp, i) =>
+                                                      i === index ? { ...sp, percentage: pct } : sp
+                                                    );
+                                                    return { ...prev, splits: applySplitsInPercentMode(next, netVal) };
+                                                  });
+                                                }}
+                                              />
+                                              <span className="text-[11px] font-bold text-indigo-600 dark:text-indigo-400 whitespace-nowrap tabular-nums">
+                                                = R$ {Number(split.amount || 0).toFixed(2)}
+                                              </span>
+                                            </div>
+                                          ) : (
+                                            <div className="flex items-center gap-2">
+                                              <input
+                                                type="number"
+                                                step="0.01"
+                                                min="0"
+                                                className="w-full h-[40px] px-3 bg-[#f5f5f7] dark:bg-zinc-900 border border-black/[0.08] dark:border-white/[0.08] rounded-xl text-xs font-bold text-gray-900 dark:text-zinc-100 tabular-nums"
+                                                value={split.amount || ''}
+                                                onChange={(e) => {
+                                                  const amt = Number(e.target.value);
+                                                  const pct = netVal > 0 ? Number(((amt / netVal) * 100).toFixed(2)) : 0;
+                                                  const newSplits = [...finTransactionForm.splits];
+                                                  newSplits[index] = {
+                                                    ...newSplits[index],
+                                                    amount: amt,
+                                                    percentage: pct,
+                                                    allocation_mode: 'value',
+                                                  };
+                                                  setFinTransactionForm({ ...finTransactionForm, splits: newSplits });
+                                                }}
+                                              />
+                                              {netVal > 0 && (
+                                                <span className="text-[10px] font-semibold text-gray-400 dark:text-zinc-500 whitespace-nowrap tabular-nums">
+                                                  {((Number(split.amount || 0) / netVal) * 100).toFixed(0)}%
+                                                </span>
+                                              )}
+                                            </div>
+                                          )}
+                                        </div>
+
+                                        <div className="sm:col-span-2">
+                                          <label className="block text-[10px] font-bold text-gray-400 dark:text-zinc-400 uppercase tracking-wider mb-1 ml-0.5">
+                                            Status
+                                          </label>
+                                          <select
+                                            className="w-full h-[40px] px-2.5 bg-[#f5f5f7] dark:bg-zinc-900 border border-black/[0.08] dark:border-white/[0.08] rounded-xl text-xs font-bold text-gray-800 dark:text-zinc-100 cursor-pointer"
+                                            value={split.status || 'pendente'}
+                                            onChange={(e) => {
+                                              const newSplits = [...finTransactionForm.splits];
+                                              newSplits[index] = { ...newSplits[index], status: e.target.value as 'pago' | 'pendente' };
+                                              setFinTransactionForm({ ...finTransactionForm, splits: newSplits });
+                                            }}
+                                          >
+                                            <option value="pendente">Pendente</option>
+                                            <option value="pago">Pago</option>
+                                          </select>
+                                        </div>
+
+                                        <div className="sm:col-span-1 flex justify-end">
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              const newSplits = finTransactionForm.splits.filter((_, i) => i !== index);
+                                              setFinTransactionForm({ ...finTransactionForm, splits: newSplits });
+                                            }}
+                                            className="h-[40px] w-[40px] flex items-center justify-center rounded-xl text-red-500 hover:bg-red-50 dark:hover:bg-red-500/15 transition-colors cursor-pointer"
+                                            title="Remover responsável"
+                                          >
+                                            <Trash2 size={16} />
+                                          </button>
+                                        </div>
+                                      </div>
+
+                                      {inlineNewRespPrompt?.index === index && (
+                                        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-2 border-t border-black/[0.06] dark:border-white/[0.08]">
+                                          <input
+                                            type="text"
+                                            placeholder="Nome do novo responsável..."
+                                            className="flex-1 h-9 px-3 bg-[#f5f5f7] dark:bg-zinc-900 border border-indigo-300 dark:border-indigo-500/40 rounded-xl text-xs font-medium text-gray-900 dark:text-zinc-100"
+                                            value={inlineNewRespPrompt.name}
+                                            onChange={(e) => setInlineNewRespPrompt({ index, name: e.target.value })}
+                                          />
+                                          <div className="flex gap-2">
+                                            <button
+                                              type="button"
+                                              onClick={async () => {
+                                                const newName = inlineNewRespPrompt.name.trim();
+                                                if (!newName) return;
+                                                try {
+                                                  const res = await fetchWithAuth('/api/finance/responsibles', {
+                                                    method: 'POST',
+                                                    body: JSON.stringify({ name: newName }),
+                                                  });
+                                                  if (res.ok) {
+                                                    await fetchResponsibles();
+                                                    const nextSplits = [...finTransactionForm.splits];
+                                                    nextSplits[index] = { ...nextSplits[index], name: newName };
+                                                    setFinTransactionForm({ ...finTransactionForm, splits: nextSplits });
+                                                    setInlineNewRespPrompt(null);
+                                                  }
+                                                } catch {
+                                                  dialogAlert('Erro ao adicionar responsável.');
+                                                }
+                                              }}
+                                              className="px-3 h-9 rounded-xl bg-indigo-600 text-white text-xs font-bold hover:bg-indigo-700 cursor-pointer"
+                                            >
+                                              Adicionar
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => setInlineNewRespPrompt(null)}
+                                              className="px-3 h-9 rounded-xl bg-gray-100 dark:bg-white/[0.08] text-gray-600 dark:text-zinc-300 text-xs font-bold cursor-pointer"
+                                            >
+                                              Cancelar
+                                            </button>
+                                          </div>
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+
+                          {/* Real-time Validation Banner */}
+                          {netVal > 0 && !divisionCheck.valid && divisionCheck.error && (
+                            <div className="p-3 rounded-xl bg-red-50 dark:bg-red-500/15 border border-red-200 dark:border-red-500/30 flex items-center gap-2 text-xs text-red-700 dark:text-red-300 font-semibold">
+                              <AlertTriangle size={15} className="shrink-0" />
+                              <span>{divisionCheck.error}</span>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {!isTransfer && !isExpenseSplitFlow && (
                         <>
-                          {/* Installment Options */}
+                          {/* Classic Installment & Split Options for Income ('receita') */}
                           <div className="mt-4 p-4 bg-gray-50 dark:bg-white/[0.04] rounded-2xl border border-gray-100 dark:border-white/[0.08]">
                             <div className="flex items-center gap-2 mb-4">
                               <input 
@@ -5223,14 +6490,11 @@ Escalas GMNL ${year}`;
                                       ? (Number(prev.total_installments) >= 2 ? prev.total_installments : '2')
                                       : '1',
                                     status: !editingFinTransaction && checked ? 'pendente' : prev.status,
-                                    splits: !editingFinTransaction && checked
-                                      ? prev.splits.map((s) => ({ ...s, status: 'pendente' }))
-                                      : prev.splits,
                                   }));
                                 }}
                                 className="w-4 h-4 text-indigo-600 rounded focus:ring-indigo-500"
                               />
-                              <label htmlFor="is_installment" className="text-sm font-semibold text-gray-700 dark:text-zinc-200">Compra Parcelada</label>
+                              <label htmlFor="is_installment" className="text-sm font-semibold text-gray-700 dark:text-zinc-200">Recebimento Parcelado</label>
                             </div>
                             
                             {finTransactionForm.is_installment && (
@@ -5244,145 +6508,14 @@ Escalas GMNL ${year}`;
                                   onChange={(e: any) => setFinTransactionForm({ ...finTransactionForm, total_installments: e.target.value })} 
                                 />
                                 <div className="text-xs text-gray-500 dark:text-zinc-400 space-y-1 tabular-nums">
-                                  <p className="italic">
-                                    * Serão mantidos {instCountPreview} lançamentos mensais automáticos com ajuste exato de centavos.
-                                  </p>
                                   {installmentPreview.length > 0 && (
                                     <p className="font-semibold text-indigo-600 dark:text-indigo-400">
                                       Previsão: {instCountPreview}x de R$ {installmentPreview[installmentPreview.length - 1].toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
-                                      {installmentPreview[0] !== installmentPreview[installmentPreview.length - 1]
-                                        ? ` (1ª de R$ ${installmentPreview[0].toLocaleString('pt-BR', { minimumFractionDigits: 2 })})`
-                                        : ''}
                                     </p>
                                   )}
                                 </div>
                               </div>
                             )}
-                          </div>
-
-                          {/* Split Responsibility */}
-                          <div className="mt-4 p-4 bg-indigo-50/50 dark:bg-indigo-500/10 rounded-2xl border border-indigo-100 dark:border-indigo-500/20">
-                            <div className="flex items-center justify-between mb-4">
-                              <div className="flex items-center gap-2">
-                                <Users size={18} className="text-indigo-600 dark:text-indigo-400" />
-                                <h4 className="text-sm font-bold text-gray-800 dark:text-zinc-100">
-                                  {finTransactionForm.is_installment ? 'Divisão de Responsabilidade (Total da Compra)' : 'Divisão de Responsabilidade'}
-                                </h4>
-                              </div>
-                              <button 
-                                onClick={() => {
-                                  const newSplits = [...finTransactionForm.splits, { name: '', amount: 0, status: 'pendente' as const }];
-                                  setFinTransactionForm({ ...finTransactionForm, splits: newSplits });
-                                }}
-                                className="text-xs font-bold text-indigo-600 dark:text-indigo-400 hover:text-indigo-800 dark:hover:text-indigo-300 flex items-center gap-1"
-                              >
-                                <Plus size={14} /> Adicionar Pessoa
-                              </button>
-                            </div>
-
-                            <div className="space-y-4 sm:space-y-3">
-                              {finTransactionForm.splits.map((split, index) => (
-                                <div key={index} className="flex flex-col sm:flex-row gap-3 sm:items-end bg-white dark:bg-[#1c1c1e] sm:bg-transparent dark:sm:bg-transparent p-3 sm:p-0 rounded-2xl border sm:border-0 border-indigo-100 dark:border-indigo-500/20 shadow-sm sm:shadow-none">
-                                  <div className="flex-1">
-                                    <label className="block text-[11px] font-bold text-gray-400 dark:text-zinc-400 uppercase tracking-widest mb-2 ml-1">Responsável</label>
-                                    <select
-                                      className="w-full px-5 py-3 bg-gray-50/50 dark:bg-zinc-900 border border-gray-200 dark:border-white/[0.08] rounded-2xl text-gray-900 dark:text-zinc-100 focus:outline-none focus:ring-4 focus:ring-indigo-500/10 focus:border-indigo-500 transition-all text-sm font-medium"
-                                      value={split.name}
-                                      onChange={async (e) => {
-                                        if (e.target.value === 'ADD_NEW') {
-                                          const name = prompt('Nome do novo responsável:');
-                                          if (name && name.trim()) {
-                                            try {
-                                              const res = await fetchWithAuth('/api/finance/responsibles', {
-                                                method: 'POST',
-                                                body: JSON.stringify({ name: name.trim() })
-                                              });
-                                              if (res.ok) {
-                                                await fetchResponsibles();
-                                                const newSplits = [...finTransactionForm.splits];
-                                                newSplits[index].name = name.trim();
-                                                setFinTransactionForm({ ...finTransactionForm, splits: newSplits });
-                                              } else {
-                                                const err = await res.json().catch(() => ({ message: res.statusText }));
-                                                dialogAlert(err.message || 'Erro ao adicionar responsável');
-                                              }
-                                            } catch (error) {
-                                              console.error('Error adding responsible:', error);
-                                              dialogAlert('Erro de conexão ao adicionar responsável');
-                                            }
-                                          }
-                                        } else {
-                                          const newSplits = [...finTransactionForm.splits];
-                                          newSplits[index].name = e.target.value;
-                                          setFinTransactionForm({ ...finTransactionForm, splits: newSplits });
-                                        }
-                                      }}
-                                    >
-                                      <option value="">Selecione...</option>
-                                      {finResponsibles.map(r => (
-                                        <option key={r.id} value={r.name}>{r.name}</option>
-                                      ))}
-                                      <option value="ADD_NEW" className="font-bold text-indigo-600">+ Adicionar Novo...</option>
-                                    </select>
-                                  </div>
-                                  <div className="w-full sm:w-36">
-                                    <Input 
-                                      label={finTransactionForm.is_installment ? "Valor Total" : "Valor"}
-                                      type="number"
-                                      step="0.01"
-                                      noMargin={true}
-                                      value={split.amount}
-                                      onChange={(e: any) => {
-                                        const newSplits = [...finTransactionForm.splits];
-                                        newSplits[index].amount = Number(e.target.value);
-                                        setFinTransactionForm({ ...finTransactionForm, splits: newSplits });
-                                      }}
-                                    />
-                                  </div>
-                                  {!isNewInstallment && !editingPurchaseGroup && (
-                                    <div className="w-full sm:w-36">
-                                      <label className="block text-[11px] font-bold text-gray-400 dark:text-zinc-400 uppercase tracking-widest mb-2 ml-1">Status</label>
-                                      <select
-                                        className="w-full px-5 py-3 bg-gray-50/50 dark:bg-zinc-900 border border-gray-200 dark:border-white/[0.08] rounded-2xl text-gray-900 dark:text-zinc-100 focus:outline-none focus:ring-4 focus:ring-indigo-500/10 focus:border-indigo-500 transition-all text-sm font-medium"
-                                        value={split.status || 'pendente'}
-                                        onChange={(e: any) => {
-                                          const newSplits = [...finTransactionForm.splits];
-                                          newSplits[index].status = e.target.value;
-                                          setFinTransactionForm({ ...finTransactionForm, splits: newSplits });
-                                        }}
-                                      >
-                                        <option value="pendente">Pendente</option>
-                                        <option value="pago">Pago</option>
-                                      </select>
-                                    </div>
-                                  )}
-                                  <div className="flex justify-end sm:pb-1">
-                                    <button 
-                                      onClick={() => {
-                                        const newSplits = finTransactionForm.splits.filter((_, i) => i !== index);
-                                        setFinTransactionForm({ ...finTransactionForm, splits: newSplits });
-                                      }}
-                                      className="p-3 text-red-500 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/15 rounded-xl flex items-center justify-center transition-colors"
-                                      title="Remover responsável"
-                                    >
-                                      <Trash2 size={18} />
-                                    </button>
-                                  </div>
-                                </div>
-                              ))}
-                              {finTransactionForm.splits.length > 0 && (
-                                <div className="pt-2 border-t border-indigo-100 dark:border-indigo-500/20 flex justify-between items-center">
-                                  <span className="text-xs font-bold text-gray-500 dark:text-zinc-400 uppercase">Total Dividido:</span>
-                                  <span className={cn("font-bold tabular-nums", 
-                                    Math.abs(splitsSum - netVal) <= 0.01
-                                      ? "text-emerald-600 dark:text-emerald-400" 
-                                      : "text-amber-600 dark:text-amber-400"
-                                  )}>
-                                    R$ {splitsSum.toLocaleString('pt-BR', { minimumFractionDigits: 2 })} / R$ {netVal.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
-                                  </span>
-                                </div>
-                              )}
-                            </div>
                           </div>
                         </>
                       )}
@@ -5393,6 +6526,7 @@ Escalas GMNL ${year}`;
                             onClick={() => {
                               setEditingFinTransaction(null);
                               setEditingPurchaseGroup(null);
+                              setInlineNewRespPrompt(null);
                               setFinTransactionForm(createEmptyFinTxForm());
                             }}
                             className="w-full sm:w-auto px-6 py-3.5 bg-gray-100 dark:bg-white/[0.08] text-gray-700 dark:text-zinc-200 font-bold text-xs rounded-xl hover:bg-gray-200 dark:hover:bg-white/[0.12] transition-colors cursor-pointer"
@@ -5405,7 +6539,9 @@ Escalas GMNL ${year}`;
                           disabled={
                             isTransfer
                               ? (!finTransactionForm.amount || !finTransactionForm.account_id || !finTransactionForm.to_account_id)
-                              : (!finTransactionForm.description || !finTransactionForm.amount || !finTransactionForm.category_id || !finTransactionForm.account_id)
+                              : isExpenseSplitFlow
+                              ? (!finTransactionForm.description || netVal <= 0 || !finTransactionForm.category_id || !divisionCheck.valid)
+                              : (!finTransactionForm.description || netVal <= 0 || !finTransactionForm.category_id || !finTransactionForm.account_id)
                           }
                           className="flex-1 w-full bg-emerald-600 text-white py-3.5 rounded-xl font-bold text-xs hover:bg-emerald-700 transition-all shadow-md shadow-emerald-200 dark:shadow-none disabled:opacity-50 disabled:shadow-none flex items-center justify-center gap-2 cursor-pointer"
                         >
@@ -5420,6 +6556,7 @@ Escalas GMNL ${year}`;
 
               {(() => {
                 const monthTransactions = finTransactions.filter((t) => {
+                  if (isCompositeChildTransaction(t)) return false;
                   const acc = finAccounts.find((a) => a.id === t.account_id);
                   return doesTransactionBelongToCompetence(t, acc, finFilter.year, finFilter.month);
                 });
@@ -5440,20 +6577,35 @@ Escalas GMNL ${year}`;
                     </div>
                     {monthTransactions.map(t => {
                       const isExpanded = expandedTransactions.has(t.id);
+                      const isDetailsOpen = expandedPurchaseDetails.has(t.id);
                       const isLongDescription = t.description.length > 40;
                       const displayDescription = isExpanded || !isLongDescription ? t.description : `${t.description.substring(0, 40)}...`;
                       const acc = finAccounts.find(a => a.id === t.account_id);
                       const catName = finCategories.find(c => c.id === t.category_id)?.name || '';
                       const isTransferRow = isTransferTransaction(t, catName);
+                      const isComposite = isCompositeParentTransaction(t);
                       const parsedSplits = parseSplitsSafe(t.splits);
                       const { paid: txPaid, pending: txPending, isPartiallyPaid } = getTransactionPaidAndPending(t);
-                      const groupSummary = t.is_installment && Number(t.total_installments || 1) > 1
+                      const groupSummary = isComposite || (t.is_installment && Number(t.total_installments || 1) > 1)
                         ? purchaseGroupSummaryMap.get(Number(t.id))
                         : undefined;
 
+                      const compositePaymentSummary = isComposite && groupSummary
+                        ? groupSummary.paymentParts
+                            .map((p) => {
+                              const accName = finAccounts.find((a) => a.id === Number(p.account_id))?.name || getPaymentMethodLabel(p.payment_method);
+                              return `${getPaymentMethodLabel(p.payment_method)}${p.installments > 1 ? ` ${p.installments}x` : ''} (${accName})`;
+                            })
+                            .join(' + ')
+                        : '';
+
+                      const rowStatus = isComposite && groupSummary
+                        ? (groupSummary.consolidatedStatus === 'quitada' ? 'pago' : groupSummary.consolidatedStatus === 'parcial' ? 'parcial' : 'pendente')
+                        : (isPartiallyPaid ? 'parcial' : t.status);
+
                       return (
-                        <div key={t.id} className={cn("bg-white dark:bg-[#1c1c1e] p-4 rounded-2xl border border-gray-100 dark:border-white/[0.08] shadow-sm flex flex-col gap-3 group transition-all", t.status === 'pendente' && !isPartiallyPaid ? 'opacity-90' : '')}>
-                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                        <div key={t.id} className={cn("bg-white dark:bg-[#1c1c1e] rounded-2xl border border-gray-100 dark:border-white/[0.08] shadow-sm flex flex-col overflow-hidden group transition-all", rowStatus === 'pendente' ? 'opacity-90' : '')}>
+                          <div className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                             <div className="flex items-start sm:items-center gap-4 flex-1 min-w-0">
                               <div className={cn(
                                 "p-3 rounded-xl shrink-0 mt-1 sm:mt-0",
@@ -5468,8 +6620,8 @@ Escalas GMNL ${year}`;
                               <div className="flex-1 min-w-0">
                                 <div className="flex items-center gap-2 flex-wrap">
                                   <h4 
-                                    className={cn("font-bold text-gray-800 dark:text-zinc-100 cursor-pointer truncate max-w-full", isLongDescription ? "hover:text-indigo-600 dark:hover:text-indigo-400" : "")}
-                                    onClick={() => isLongDescription && toggleTransaction(t.id)}
+                                    className={cn("font-bold text-gray-800 dark:text-zinc-100 cursor-pointer truncate max-w-full", (isLongDescription || groupSummary) ? "hover:text-indigo-600 dark:hover:text-indigo-400" : "")}
+                                    onClick={() => groupSummary ? togglePurchaseDetails(t.id) : (isLongDescription && toggleTransaction(t.id))}
                                   >
                                     {displayDescription}
                                   </h4>
@@ -5481,7 +6633,12 @@ Escalas GMNL ${year}`;
                                       {isExpanded ? 'Ver menos' : 'Ver mais'}
                                     </button>
                                   )}
-                                  {t.is_installment && (
+                                  {isComposite && groupSummary && (
+                                    <span className="text-[10px] font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-500/15 px-2 py-0.5 rounded-full shrink-0">
+                                      Compra dividida ({groupSummary.paymentParts.length} formas)
+                                    </span>
+                                  )}
+                                  {!isComposite && t.is_installment && (
                                     <span className="text-[10px] font-bold text-blue-600 dark:text-blue-300 bg-blue-50 dark:bg-blue-500/15 px-2 py-0.5 rounded-full shrink-0">
                                       Parcela {t.installment_number}/{t.total_installments}
                                     </span>
@@ -5498,23 +6655,23 @@ Escalas GMNL ${year}`;
                                       {groupSummary.consolidatedStatus === 'quitada'
                                         ? 'Compra Quitada'
                                         : groupSummary.consolidatedStatus === 'parcial'
-                                        ? `Compra Parcial (${groupSummary.paidCount}/${groupSummary.totalInstallments})`
+                                        ? `Compra Parcial (${groupSummary.paidCount}/${groupSummary.siblings.length})`
                                         : 'Compra Pendente'}
                                     </span>
                                   )}
                                 </div>
                                 <p className="text-xs text-gray-500 dark:text-zinc-400 mt-0.5 truncate">
                                   {formatDateString(t.date)}
-                                  {t.due_date && (acc?.type === 'credito' || t.is_installment) ? ` (Venc: ${formatDateString(t.due_date)})` : ''}
+                                  {!isComposite && t.due_date && (acc?.type === 'credito' || t.is_installment) ? ` (Venc: ${formatDateString(t.due_date)})` : ''}
                                   {catName ? ` • ${catName}` : ''}
-                                  {acc?.name ? ` • ${acc.name}` : ''}
+                                  {isComposite && compositePaymentSummary ? ` • ${compositePaymentSummary}` : acc?.name ? ` • ${acc.name}` : ''}
                                 </p>
-                                {isPartiallyPaid && (
+                                {!isComposite && isPartiallyPaid && (
                                   <p className="text-[10px] font-semibold text-blue-600 dark:text-blue-400 mt-0.5 tabular-nums">
                                     Pago: R$ {txPaid.toLocaleString('pt-BR', { minimumFractionDigits: 2 })} • Em aberto: R$ {txPending.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
                                   </p>
                                 )}
-                                {parsedSplits.length > 0 && (
+                                {!isDetailsOpen && parsedSplits.length > 0 && (
                                   <div className="flex flex-wrap gap-1.5 mt-1.5">
                                     {parsedSplits.map((s, idx) => (
                                       <button
@@ -5534,15 +6691,36 @@ Escalas GMNL ${year}`;
                                     ))}
                                   </div>
                                 )}
-                                <div className="mt-1.5 flex items-center gap-2">
-                                  <button
-                                    type="button"
-                                    onClick={() => handleToggleSingleInstallmentStatus(t)}
-                                    className="cursor-pointer"
-                                    title="Alternar status desta parcela/lançamento"
-                                  >
-                                    <FinancialStatusBadge status={isPartiallyPaid ? 'parcial' : t.status} />
-                                  </button>
+                                <div className="mt-1.5 flex items-center gap-3 flex-wrap">
+                                  {isComposite ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => togglePurchaseDetails(t.id)}
+                                      className="cursor-pointer"
+                                      title="Clique para ver e gerenciar pagamentos"
+                                    >
+                                      <FinancialStatusBadge status={rowStatus} />
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleToggleSingleInstallmentStatus(t)}
+                                      className="cursor-pointer"
+                                      title="Alternar status desta parcela/lançamento"
+                                    >
+                                      <FinancialStatusBadge status={rowStatus} />
+                                    </button>
+                                  )}
+                                  {groupSummary && (
+                                    <button
+                                      type="button"
+                                      onClick={() => togglePurchaseDetails(t.id)}
+                                      className="inline-flex items-center gap-1 text-[11px] font-bold text-indigo-600 dark:text-indigo-400 hover:text-indigo-800 dark:hover:text-indigo-300 cursor-pointer"
+                                    >
+                                      {isDetailsOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                                      <span>{isDetailsOpen ? 'Ocultar detalhamento' : 'Ver detalhamento'}</span>
+                                    </button>
+                                  )}
                                 </div>
                               </div>
                             </div>
@@ -5561,7 +6739,7 @@ Escalas GMNL ${year}`;
                                 <button 
                                   onClick={() => openEditFinTransaction(t)}
                                   className="p-2 text-gray-400 dark:text-zinc-400 hover:text-indigo-600 dark:hover:text-indigo-400 bg-gray-50 dark:bg-white/[0.06] md:bg-transparent dark:md:bg-transparent rounded-lg transition-all"
-                                  title={t.is_installment ? "Editar compra parcelada" : "Editar"}
+                                  title={isComposite ? "Editar compra dividida" : t.is_installment ? "Editar compra parcelada" : "Editar"}
                                 >
                                   <Edit2 size={18} />
                                 </button>
@@ -5575,6 +6753,7 @@ Escalas GMNL ${year}`;
                               </div>
                             </div>
                           </div>
+                          {isDetailsOpen && groupSummary && renderPurchaseDetailsPanel(groupSummary)}
                         </div>
                       );
                     })}
