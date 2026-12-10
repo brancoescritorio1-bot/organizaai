@@ -3413,14 +3413,14 @@ Verifiquei aqui que constam valores pendentes em seu nome acumulados.
                 )}
               </div>
 
-              {/* 2. DADOS DA COMPETÊNCIA & LEITURA (1ª LINHA) */}
+              {/* 2. DADOS DA COMPETÊNCIA, LEITURA & VENCIMENTO */}
               <div className="bg-white dark:bg-[#1c1c1e] rounded-2xl border border-slate-200/80 dark:border-white/[0.08] p-5 sm:p-6 shadow-xs">
                 <h3 className="text-sm font-bold text-slate-900 dark:text-[#f5f5f7] flex items-center gap-2 pb-3 mb-4 border-b border-slate-100 dark:border-white/[0.06]">
                   <Calendar size={16} className="text-slate-700 dark:text-zinc-300" />
-                  2. Mês de Referência & Data de Leitura
+                  2. Competência, Leitura & Vencimento
                 </h3>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                   <div>
                     <label className="block text-[11px] font-bold text-slate-600 dark:text-zinc-400 uppercase tracking-wider mb-1.5">
                       Mês de Referência (Competência)
@@ -3459,6 +3459,18 @@ Verifiquei aqui que constam valores pendentes em seu nome acumulados.
                       type="date"
                       value={billForm.reading_date}
                       onChange={e => setBillForm({ ...billForm, reading_date: e.target.value })}
+                      className="w-full px-3.5 py-2.5 bg-slate-50/70 dark:bg-zinc-900 border border-slate-200 dark:border-white/[0.1] rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900/10 dark:focus:ring-white/10 focus:border-slate-800 dark:focus:border-white/25 transition-all text-xs font-semibold text-slate-800 dark:text-zinc-100"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-600 dark:text-zinc-400 uppercase tracking-wider mb-1.5">
+                      Data de Vencimento
+                    </label>
+                    <input 
+                      type="date"
+                      value={billForm.due_date}
+                      onChange={e => setBillForm({ ...billForm, due_date: e.target.value })}
                       className="w-full px-3.5 py-2.5 bg-slate-50/70 dark:bg-zinc-900 border border-slate-200 dark:border-white/[0.1] rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900/10 dark:focus:ring-white/10 focus:border-slate-800 dark:focus:border-white/25 transition-all text-xs font-semibold text-slate-800 dark:text-zinc-100"
                     />
                   </div>

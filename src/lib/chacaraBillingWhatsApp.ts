@@ -48,10 +48,11 @@ export function formatPtBrCurrencyValue(amount: number): string {
 }
 
 /**
- * Computes default `reading_date` and `due_date` (YYYY-MM-DD) within the given
- * competence `monthReference` (`YYYY-MM`).
+ * Computes default `reading_date` (same month as `monthReference`) and
+ * `due_date` (month following `monthReference`) in `YYYY-MM-DD`.
  *
- * Ex.: `2026-11` com `defaultReadingDay = 15` resulta em `readingDate = '2026-11-15'`.
+ * Ex.: `2026-11` com `defaultReadingDay = 15` e `defaultDueDay = 10`
+ * resulta em `readingDate = '2026-11-15'` e `dueDate = '2026-12-10'`.
  */
 export function computeChacaraBillDatesFromCompetence(
   monthReference: string,
@@ -85,26 +86,29 @@ export function computeChacaraBillDatesFromCompetence(
     refMonth = now.getMonth() + 1;
   }
 
-  const daysInMonth = new Date(refYear, refMonth, 0).getDate();
-
+  const daysInReadingMonth = new Date(refYear, refMonth, 0).getDate();
   const readingDayNum =
     Number.isFinite(Number(defaultReadingDay)) && Number(defaultReadingDay) > 0
       ? Math.trunc(Number(defaultReadingDay))
       : 5;
-  const clampedReadingDay = Math.min(Math.max(1, readingDayNum), daysInMonth);
+  const clampedReadingDay = Math.min(Math.max(1, readingDayNum), daysInReadingMonth);
 
+  const dueYear = refMonth === 12 ? refYear + 1 : refYear;
+  const dueMonth = refMonth === 12 ? 1 : refMonth + 1;
+  const daysInDueMonth = new Date(dueYear, dueMonth, 0).getDate();
   const dueDayNum =
     Number.isFinite(Number(defaultDueDay)) && Number(defaultDueDay) > 0
       ? Math.trunc(Number(defaultDueDay))
       : 10;
-  const clampedDueDay = Math.min(Math.max(1, dueDayNum), daysInMonth);
+  const clampedDueDay = Math.min(Math.max(1, dueDayNum), daysInDueMonth);
 
   const mm = String(refMonth).padStart(2, '0');
+  const dueMm = String(dueMonth).padStart(2, '0');
   const normalizedRef = `${refYear}-${mm}`;
   return {
     monthReference: normalizedRef,
     readingDate: `${normalizedRef}-${String(clampedReadingDay).padStart(2, '0')}`,
-    dueDate: `${normalizedRef}-${String(clampedDueDay).padStart(2, '0')}`,
+    dueDate: `${dueYear}-${dueMm}-${String(clampedDueDay).padStart(2, '0')}`,
   };
 }
 

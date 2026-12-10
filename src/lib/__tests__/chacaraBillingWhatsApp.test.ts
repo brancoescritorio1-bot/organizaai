@@ -336,39 +336,36 @@ test('10. Morador com débitos encontrados, mas 0 selecionados: envia apenas a c
   assert.equal(formatMonthReferenceLabel('2026-02'), 'Fevereiro/2026');
 });
 
-test('11. Competência/referência define a leitura e o vencimento no próprio mês da referência (ex.: Novembro -> 15/11)', () => {
-  assert.deepEqual(computeChacaraBillDatesFromCompetence('2026-11', 15, 20), {
+test('11. Competência/referência define a leitura no mês da referência e o vencimento no mês seguinte (ex.: Novembro -> leitura 15/11, vencimento 10/12)', () => {
+  assert.deepEqual(computeChacaraBillDatesFromCompetence('2026-11', 15, 10), {
     monthReference: '2026-11',
     readingDate: '2026-11-15',
-    dueDate: '2026-11-20',
+    dueDate: '2026-12-10',
   });
 
-  // Janeiro e Dezembro (fronteiras de ano)
-  assert.deepEqual(computeChacaraBillDatesFromCompetence('2026-01', 15, 10), {
-    monthReference: '2026-01',
-    readingDate: '2026-01-15',
-    dueDate: '2026-01-10',
-  });
-  assert.deepEqual(computeChacaraBillDatesFromCompetence('2026-12', 15, 25), {
+  // Dezembro rola o vencimento para Janeiro do ano seguinte
+  assert.deepEqual(computeChacaraBillDatesFromCompetence('2026-12', 15, 10), {
     monthReference: '2026-12',
     readingDate: '2026-12-15',
-    dueDate: '2026-12-25',
+    dueDate: '2027-01-10',
   });
 
-  // Ajuste de último dia do mês em fevereiro (não bissexto e bissexto) e meses de 30 dias
-  assert.deepEqual(computeChacaraBillDatesFromCompetence('2026-02', 31, 30), {
-    monthReference: '2026-02',
-    readingDate: '2026-02-28',
+  // Janeiro -> leitura em Janeiro, vencimento em Fevereiro com ajuste de último dia
+  assert.deepEqual(computeChacaraBillDatesFromCompetence('2026-01', 31, 31), {
+    monthReference: '2026-01',
+    readingDate: '2026-01-31',
     dueDate: '2026-02-28',
   });
-  assert.deepEqual(computeChacaraBillDatesFromCompetence('2024-02', 31, 30), {
-    monthReference: '2024-02',
-    readingDate: '2024-02-29',
+  assert.deepEqual(computeChacaraBillDatesFromCompetence('2024-01', 31, 31), {
+    monthReference: '2024-01',
+    readingDate: '2024-01-31',
     dueDate: '2024-02-29',
   });
-  assert.deepEqual(computeChacaraBillDatesFromCompetence('2026-11', 31, 31), {
-    monthReference: '2026-11',
-    readingDate: '2026-11-30',
+
+  // Outubro -> leitura em Outubro (31 dias), vencimento em Novembro (30 dias)
+  assert.deepEqual(computeChacaraBillDatesFromCompetence('2026-10', 31, 31), {
+    monthReference: '2026-10',
+    readingDate: '2026-10-31',
     dueDate: '2026-11-30',
   });
 });
