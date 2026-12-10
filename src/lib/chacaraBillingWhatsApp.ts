@@ -323,11 +323,15 @@ Subtotal: R$ ${Number(waterTotal).toLocaleString('pt-BR', { minimumFractionDigit
     const debitLines = uniqueSelectedDebits.map(
       (d) => `${d.monthLabel} - R$ ${formatPtBrCurrencyValue(d.pendingAmount)}`
     );
+    const { currentBillAmount, totalToPay } = calculateBillWithSelectedDebits(
+      bill,
+      uniqueSelectedDebits
+    );
+    message += `\n\nTotal da conta (${capitalizedMonth}/${year}): R$ ${formatPtBrCurrencyValue(currentBillAmount)}`;
     message += `\n\n*Débitos:*\n${debitLines.join('\n')}`;
-    const { totalToPay } = calculateBillWithSelectedDebits(bill, uniqueSelectedDebits);
-    message += `\n\n*Total a pagar: R$ ${Number(totalToPay).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}*`;
+    message += `\n\n*Total a pagar: R$ ${formatPtBrCurrencyValue(totalToPay)}*`;
   } else {
-    message += `\n\n*Total a pagar: R$ ${Number(bill.total).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}*`;
+    message += `\n\n*Total a pagar: R$ ${formatPtBrCurrencyValue(bill.total)}*`;
   }
 
   if (bill.observations) {

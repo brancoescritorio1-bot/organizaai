@@ -151,6 +151,7 @@ test('4. Seleção de apenas 1 mês atualiza total e inclui somente esse mês na
     selectedDebits: selected,
   });
 
+  assert.equal(msg.includes('Total da conta (Dezembro/2026): R$ 150,00'), true);
   assert.equal(msg.includes('*Débitos:*\nNovembro/2026 - R$ 35,00'), true);
   assert.equal(msg.includes('Outubro/2026'), false);
   assert.equal(msg.includes('*Total a pagar: R$ 185,00*'), true);
@@ -177,6 +178,7 @@ test('5. Seleção de múltiplos meses (subconjunto)', () => {
     selectedDebits: selected,
   });
 
+  assert.equal(msg.includes('Total da conta (Dezembro/2026): R$ 150,00'), true);
   assert.equal(msg.includes('*Débitos:*\nNovembro/2026 - R$ 35,00\nSetembro/2026 - R$ 42,00'), true);
   assert.equal(msg.includes('Outubro/2026'), false);
   assert.equal(msg.includes('*Total a pagar: R$ 227,00*'), true);
@@ -202,6 +204,7 @@ test('6. Seleção de todos os meses pendentes', () => {
     selectedDebits: debits,
   });
 
+  assert.equal(msg.includes('Total da conta (Dezembro/2026): R$ 150,00'), true);
   assert.equal(
     msg.includes('*Débitos:*\nNovembro/2026 - R$ 35,00\nOutubro/2026 - R$ 28,00\nSetembro/2026 - R$ 42,00'),
     true
@@ -260,6 +263,7 @@ test('8. Morador com pagamento parcial: considera somente o saldo restante efeti
     selectedDebits: debits,
   });
 
+  assert.equal(msg.includes('Total da conta (Dezembro/2026): R$ 150,00'), true);
   assert.equal(msg.includes('*Débitos:*\nNovembro/2026 - R$ 35,00'), true);
   assert.equal(msg.includes('*Total a pagar: R$ 185,00*'), true);
 });
@@ -329,6 +333,7 @@ test('10. Morador com débitos encontrados, mas 0 selecionados: envia apenas a c
   });
 
   assert.equal(msgNoSelection, msgDefault);
+  assert.equal(msgNoSelection.includes('Total da conta'), false);
   assert.equal(msgNoSelection.includes('Débitos'), false);
   assert.equal(msgNoSelection.includes('Novembro/2026'), false);
   assert.equal(msgNoSelection.includes('*Total a pagar: R$ 150,00*'), true);
