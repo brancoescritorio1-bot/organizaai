@@ -45,7 +45,10 @@ import {
   ChevronsLeft,
   ChevronsRight,
   Banknote,
-  MessageSquare
+  MessageSquare,
+  ArrowUpDown,
+  ArrowUp,
+  ArrowDown
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import jsPDF from 'jspdf';
@@ -68,6 +71,14 @@ import {
   toCents,
   fromCents,
 } from '../lib/chacaraFinance';
+import {
+  PriorPendingDebit,
+  buildChacaraBillWhatsAppMessage,
+  calculateBillWithSelectedDebits,
+  formatMonthReferenceLabel,
+  formatPtBrCurrencyValue,
+  getResidentPriorPendingDebits,
+} from '../lib/chacaraBillingWhatsApp';
 
 interface ChacaraManagerProps {
   fetchWithAuth: (url: string, options?: RequestInit) => Promise<Response>;
@@ -366,9 +377,26 @@ export const ChacaraManager: React.FC<ChacaraManagerProps> = ({ fetchWithAuth, a
   const [paymentDateModal, setPaymentDateModal] = useState<{isOpen: boolean, bill: ChacaraBill | null, date: string, amountPaid: number, paidCategories: Record<string, boolean>, isDivergent: boolean}>({isOpen: false, bill: null, date: '', amountPaid: 0, paidCategories: {}, isDivergent: false});
   const [pendingDetailsModal, setPendingDetailsModal] = useState<{isOpen: boolean, user: ChacaraUser | null}>({isOpen: false, user: null});
   const [invoiceDetailsModal, setInvoiceDetailsModal] = useState<{isOpen: boolean, bill: ChacaraBill | null}>({isOpen: false, bill: null});
+  const [whatsappDebitsModal, setWhatsappDebitsModal] = useState<{
+    isOpen: boolean;
+    bill: ChacaraBill | null;
+    user: ChacaraUser | null;
+    debits: PriorPendingDebit[];
+    selectedBillIds: number[];
+  }>({
+    isOpen: false,
+    bill: null,
+    user: null,
+    debits: [],
+    selectedBillIds: [],
+  });
   const [highlightedBillId, setHighlightedBillId] = useState<number | null>(null);
   const [pendingSearch, setPendingSearch] = useState('');
   const [pendingSort, setPendingSort] = useState<'name' | 'balance'>('name');
+  const [historySort, setHistorySort] = useState<{
+    field: 'default' | 'name' | 'energy' | 'water' | 'total' | 'status';
+    dir: 'asc' | 'desc';
+  }>({ field: 'default', dir: 'asc' });
   const [detailsYearFilter, setDetailsYearFilter] = useState<string>('all');
   const [detailsMonthFilter, setDetailsMonthFilter] = useState<string>('all');
   const modalContentRef = useRef<HTMLDivElement>(null);
@@ -1385,6 +1413,17 @@ export const ChacaraManager: React.FC<ChacaraManagerProps> = ({ fetchWithAuth, a
     }
   };
 
+  const openWhatsAppForBill = (
+    bill: ChacaraBill,
+    user: ChacaraUser,
+    selectedDebits: PriorPendingDebit[] = []
+  ) => {
+    const msg = getBillWhatsAppMessage(bill, user, settings, selectedDebits);
+    const encodedMessage = encodeURIComponent(msg);
+    const phone = formatWAPhone(user.phone || '');
+    window.open(`https://wa.me/${phone}?text=${encodedMessage}`, '_blank');
+  };
+
   const sendWhatsApp = (bill: ChacaraBill) => {
     const user = users.find(u => u.id === Number(bill.chacara_user_id));
     if (!user) {
@@ -1392,105 +1431,34 @@ export const ChacaraManager: React.FC<ChacaraManagerProps> = ({ fetchWithAuth, a
       return;
     }
 
-    const msg = getBillWhatsAppMessage(bill, user, settings);
-    const encodedMessage = encodeURIComponent(msg);
-    const phone = formatWAPhone(user.phone);
-    window.open(`https://wa.me/${phone}?text=${encodedMessage}`, '_blank');
+    const priorDebits = getResidentPriorPendingDebits(bill, bills);
+    if (priorDebits.length === 0) {
+      openWhatsAppForBill(bill, user, []);
+      return;
+    }
+
+    setWhatsappDebitsModal({
+      isOpen: true,
+      bill,
+      user,
+      debits: priorDebits,
+      selectedBillIds: [],
+    });
   };
 
-  const getBillWhatsAppMessage = (bill: ChacaraBill, user: ChacaraUser, settings: ChacaraSettings) => {
-    const hasEnergy = user.has_energy !== false && user.energy_active !== false;
-    const hasWater = user.has_water !== false && user.water_active !== false;
-
-    const energyReadings = bill.energy_readings || [];
-    const waterReadings = bill.water_readings || [];
-
-    const consumption = energyReadings.length > 0 
-      ? energyReadings.reduce((acc, r) => acc + (r.curr - r.prev), 0)
-      : (bill.curr_reading - bill.prev_reading) + ((bill.curr_reading_2 || 0) - (bill.prev_reading_2 || 0));
-    const energyTotal = consumption * bill.kwh_value;
-    
-    const waterConsumption = waterReadings.length > 0
-      ? waterReadings.reduce((acc, r) => acc + (r.curr - r.prev), 0)
-      : (bill.water_curr_reading || 0) - (bill.water_prev_reading || 0) + ((bill.water_curr_reading_2 || 0) - (bill.water_prev_reading_2 || 0));
-    const waterServiceFee = bill.water_service_fee || 0;
-    const waterTotal = (waterConsumption * (bill.water_value || 0)) + waterServiceFee;
-    const apportionment = bill.include_apportionment ? (bill.apportionment_value || 0) : 0;
-    const reserveFund = bill.include_reserve_fund ? (bill.reserve_fund || 0) : 0;
-
-    const [year, month] = bill.month_reference.split('-');
-    const monthName = new Date(Number(year), Number(month) - 1).toLocaleString('pt-BR', { month: 'long' });
-    const capitalizedMonth = monthName.charAt(0).toUpperCase() + monthName.slice(1);
-
-    const greeting = getGreeting();
-    const firstName = getFirstName(user.name) || user.name;
-    let message = `${greeting}, ${firstName}!
-Segue a conta referente à Associação Comunitária Vivendas da Serra – ${capitalizedMonth}/${year}.
-
-Data da leitura: ${new Date(bill.reading_date + 'T12:00:00').toLocaleDateString('pt-BR')}
-
-*Energia*`;
-
-    if (hasEnergy) {
-      if (energyReadings.length > 1) {
-        energyReadings.forEach((r, idx) => {
-          message += `\n*Padrão ${idx + 1}*
-Leitura anterior: ${Number(r.prev).toLocaleString('pt-BR', { maximumFractionDigits: 0 })}
-Leitura atual: ${Number(r.curr).toLocaleString('pt-BR', { maximumFractionDigits: 0 })}
-Consumo: ${Number(r.curr - r.prev).toLocaleString('pt-BR', { maximumFractionDigits: 0 })} kWh\n`;
-        });
-        message += `\nConsumo Total: ${Number(consumption).toLocaleString('pt-BR', { maximumFractionDigits: 0 })} kWh`;
-      } else if (energyReadings.length === 1) {
-        message += `
-Leitura anterior: ${Number(energyReadings[0].prev).toLocaleString('pt-BR', { maximumFractionDigits: 0 })}
-Leitura atual: ${Number(energyReadings[0].curr).toLocaleString('pt-BR', { maximumFractionDigits: 0 })}
-Consumo: ${Number(consumption).toLocaleString('pt-BR', { maximumFractionDigits: 0 })} kWh`;
-      }
-      message += `\nValor do kWh: R$ ${Number(bill.kwh_value).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-Subtotal: R$ ${Number(energyTotal).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-    } else {
-      message += `\n(Não aplicável)`;
-    }
-
-    message += `\n\n*Água*`;
-    if (hasWater) {
-      if (waterReadings.length > 1) {
-        waterReadings.forEach((r, idx) => {
-          message += `\n*Hidrômetro ${idx + 1}*
-Leitura anterior: ${Number(r.prev).toLocaleString('pt-BR', { maximumFractionDigits: 0 })}
-Leitura atual: ${Number(r.curr).toLocaleString('pt-BR', { maximumFractionDigits: 0 })}
-Consumo: ${Number(r.curr - r.prev).toLocaleString('pt-BR', { maximumFractionDigits: 0 })} m³\n`;
-        });
-        message += `\nConsumo Total: ${Number(waterConsumption).toLocaleString('pt-BR', { maximumFractionDigits: 0 })} m³`;
-      } else if (waterReadings.length === 1) {
-        message += `
-Leitura anterior: ${Number(waterReadings[0].prev).toLocaleString('pt-BR', { maximumFractionDigits: 0 })}
-Leitura atual: ${Number(waterReadings[0].curr).toLocaleString('pt-BR', { maximumFractionDigits: 0 })}
-Consumo: ${Number(waterConsumption).toLocaleString('pt-BR', { maximumFractionDigits: 0 })} m³`;
-      }
-      message += `
-Valor do m³: R$ ${Number(bill.water_value || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-Prestador de serviço: R$ ${Number(waterServiceFee).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-Subtotal: R$ ${Number(waterTotal).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-    } else {
-      message += `\n(Não aplicável)`;
-    }
-
-    message += `\n\nFundo de reserva: R$ ${reserveFund > 0 ? Number(reserveFund).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : ' — '}`;
-    message += `\nPag. Adv. e Contador: R$ ${Number(apportionment).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-    
-    message += `\n\n*Data de vencimento: ${new Date(bill.due_date + 'T12:00:00').toLocaleDateString('pt-BR')}*`;
-    message += `\n\n*Total a pagar: R$ ${Number(bill.total).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}*`;
-
-    if (bill.observations) {
-      message += `\n\nObservações: ${bill.observations}`;
-    }
-
-    if (settings.whatsapp_observation) {
-      message += `\n\n${settings.whatsapp_observation}`;
-    }
-    
-    return message;
+  const getBillWhatsAppMessage = (
+    bill: ChacaraBill,
+    user: ChacaraUser,
+    settings: ChacaraSettings,
+    selectedDebits: PriorPendingDebit[] = []
+  ) => {
+    return buildChacaraBillWhatsAppMessage({
+      bill,
+      user,
+      settings,
+      greeting: getGreeting(),
+      selectedDebits,
+    });
   };
 
   const sendPendingSummaryWhatsApp = (user: ChacaraUser, pendingBills: ChacaraBill[]) => {
@@ -3929,352 +3897,766 @@ Verifiquei aqui que constam valores pendentes em seu nome acumulados.
               )}
             </div>
 
-            <div className="bg-white dark:bg-[#1c1c1e] rounded-2xl shadow-sm border border-gray-100 dark:border-white/[0.08] overflow-hidden">
-              <div className="p-6 border-b border-gray-100 dark:border-white/[0.06] flex flex-col md:flex-row md:items-center justify-between gap-4">
-                <h3 className="text-lg font-bold text-gray-800 dark:text-[#f5f5f7] flex items-center gap-2">
-                  <History size={20} className="text-indigo-600 dark:text-indigo-400" />
-                  Histórico de Lançamentos
-                </h3>
-                <div className="flex flex-col sm:flex-row items-center gap-3">
-                  <div className="relative flex items-center gap-2 bg-gray-50 dark:bg-zinc-900 p-2 rounded-xl border border-gray-100 dark:border-white/[0.08] w-full sm:w-auto">
-                    <Search size={18} className="text-gray-400 dark:text-zinc-500 shrink-0" />
-                    <input 
-                      type="text" 
-                      placeholder="Buscar por morador, valor, CPF, telefone, rua, casa..."
-                      value={searchBill}
-                      onChange={(e) => setSearchBill(e.target.value)}
-                      className="bg-transparent border-none focus:ring-0 text-sm font-medium text-gray-700 dark:text-zinc-100 placeholder:text-gray-400 dark:placeholder:text-zinc-500 w-full sm:w-64 pr-6 outline-none"
-                    />
-                    {searchBill && (
-                      <button
-                        onClick={() => setSearchBill('')}
-                        className="text-gray-400 dark:text-zinc-500 hover:text-gray-600 dark:hover:text-zinc-300 text-xs px-1"
-                        title="Limpar busca"
-                      >
-                        ✕
-                      </button>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-2 bg-gray-50 dark:bg-zinc-900 p-2 rounded-xl border border-gray-100 dark:border-white/[0.08] w-full sm:w-auto">
-                    <Filter size={18} className="text-gray-400 dark:text-zinc-500 shrink-0" />
-                    <input 
-                      type="month" 
-                      value={filterMonth}
-                      onChange={(e) => setFilterMonth(e.target.value)}
-                      className="bg-transparent border-none focus:ring-0 text-sm font-medium text-gray-700 dark:text-zinc-100 w-full"
-                    />
-                    {filterMonth && (
-                      <button
-                        onClick={() => setFilterMonth('')}
-                        className="text-[11px] text-gray-500 dark:text-zinc-300 hover:text-indigo-600 dark:hover:text-indigo-400 whitespace-nowrap font-medium px-1 bg-white/60 dark:bg-white/[0.08] hover:bg-white dark:hover:bg-white/[0.14] rounded border border-gray-200/60 dark:border-white/[0.1]"
-                        title="Ver todos os meses"
-                      >
-                        Todos
-                      </button>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-2 bg-gray-50 dark:bg-zinc-900 p-2 rounded-xl border border-gray-100 dark:border-white/[0.08] w-full sm:w-auto">
-                    <CheckCircle size={18} className="text-gray-400 dark:text-zinc-500 shrink-0" />
-                    <select 
-                      value={statusFilter}
-                      onChange={(e) => setStatusFilter(e.target.value as any)}
-                      className="bg-transparent border-none focus:ring-0 text-sm font-medium text-gray-700 dark:text-zinc-100 w-full outline-none"
-                    >
-                      <option value="all" className="dark:bg-[#1c1c1e]">Todos Status</option>
-                      <option value="pending" className="dark:bg-[#1c1c1e]">Pendente</option>
-                      <option value="partial" className="dark:bg-[#1c1c1e]">Parcial</option>
-                      <option value="paid" className="dark:bg-[#1c1c1e]">Pago</option>
-                    </select>
-                  </div>
-                  <button 
-                    onClick={exportToPDF}
-                    className="w-full sm:w-auto p-2 bg-indigo-50 dark:bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 rounded-xl hover:bg-indigo-100 dark:hover:bg-indigo-500/25 transition-all flex items-center justify-center gap-2 px-4 font-bold text-sm"
-                  >
-                    <Download size={18} />
-                    Exportar PDF
-                  </button>
-                </div>
-              </div>
+            {(() => {
+              const toggleHistorySort = (field: 'name' | 'energy' | 'water' | 'total' | 'status') => {
+                setHistorySort(prev => {
+                  if (prev.field === field) {
+                    return prev.dir === 'asc'
+                      ? { field, dir: 'desc' }
+                      : { field: 'default', dir: 'asc' };
+                  }
+                  return { field, dir: 'asc' };
+                });
+              };
 
-              {/* Desktop Table View */}
-              <div className="overflow-x-auto hidden md:block">
-                <table className="w-full text-left border-collapse">
-                  <thead>
-                    <tr className="bg-gray-50 dark:bg-white/[0.03] border-b border-gray-100 dark:border-white/[0.06]">
-                      <th className="px-6 py-4 text-xs font-bold text-gray-500 dark:text-zinc-400 uppercase">Usuário</th>
-                      <th className="px-6 py-4 text-xs font-bold text-gray-500 dark:text-zinc-400 uppercase text-center">Total Energia</th>
-                      <th className="px-6 py-4 text-xs font-bold text-gray-500 dark:text-zinc-400 uppercase text-center">Total Água</th>
-                      <th className="px-6 py-4 text-xs font-bold text-gray-500 dark:text-zinc-400 uppercase text-center">Pag. Adv. e Cont.</th>
-                      <th className="px-6 py-4 text-xs font-bold text-gray-500 dark:text-zinc-400 uppercase text-center">Fundo de Reserva</th>
-                      <th className="px-6 py-4 text-xs font-bold text-gray-500 dark:text-zinc-400 uppercase text-center">Taxas de Serviço</th>
-                      <th className="px-6 py-4 text-xs font-bold text-gray-500 dark:text-zinc-400 uppercase text-center">Total</th>
-                      <th className="px-6 py-4 text-xs font-bold text-gray-500 dark:text-zinc-400 uppercase text-center">Status</th>
-                      <th className="px-6 py-4 text-xs font-bold text-gray-500 dark:text-zinc-400 uppercase text-right">Ações</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {filteredBills.map(bill => {
-                        const user = users.find(u => u.id === bill.chacara_user_id);
-                        const isPaid = bill.status === 'paid';
-                        const isPartial = bill.status === 'partial' || (!isPaid && (bill.amount_paid || 0) > 0);
-                        
-                        const energyReadings = bill.energy_readings || [];
-                        const waterReadings = bill.water_readings || [];
+              const renderSortIcon = (field: 'name' | 'energy' | 'water' | 'total' | 'status') => {
+                if (historySort.field !== field) {
+                  return <ArrowUpDown size={12} className="text-slate-300 dark:text-zinc-600 group-hover:text-slate-500 dark:group-hover:text-zinc-400 transition-colors shrink-0" />;
+                }
+                return historySort.dir === 'asc'
+                  ? <ArrowUp size={12} className="text-indigo-600 dark:text-indigo-400 shrink-0" />
+                  : <ArrowDown size={12} className="text-indigo-600 dark:text-indigo-400 shrink-0" />;
+              };
 
-                        const energyConsumption = energyReadings.length > 0
-                          ? energyReadings.reduce((acc, r) => acc + (r.curr - r.prev), 0)
-                          : (bill.curr_reading - bill.prev_reading) + ((bill.curr_reading_2 || 0) - (bill.prev_reading_2 || 0));
-                        const energyTotal = energyConsumption * bill.kwh_value;
-                        
-                        const waterConsumption = waterReadings.length > 0
-                          ? waterReadings.reduce((acc, r) => acc + (r.curr - r.prev), 0)
-                          : (bill.water_curr_reading || 0) - (bill.water_prev_reading || 0) + ((bill.water_curr_reading_2 || 0) - (bill.water_prev_reading_2 || 0));
-                        const waterValueTotal = waterConsumption * (bill.water_value || 0);
-                        
-                        const apportionment = bill.include_apportionment ? (bill.apportionment_value || 0) : 0;
-                        const reserveFund = bill.include_reserve_fund ? (bill.reserve_fund || 0) : 0;
-                        const serviceFee = bill.water_service_fee || 0;
+              const todayStr = getLocalTodayStr();
+              const usersMap = new Map<number, ChacaraUser>();
+              users.forEach(u => usersMap.set(Number(u.id), u));
 
+              const preparedRows = filteredBills.map(bill => {
+                const user = usersMap.get(Number(bill.chacara_user_id));
+                const isPaid = bill.status === 'paid';
+                const paidAmt = isPaid ? bill.total : (bill.amount_paid || 0);
+                const isPartial = !isPaid && (bill.status === 'partial' || paidAmt > 0);
+                const remainingAmt = isPaid ? 0 : Math.max(0, fromCents(toCents(bill.total) - toCents(paidAmt)));
+
+                const energyReadings = bill.energy_readings || [];
+                const waterReadings = bill.water_readings || [];
+
+                const energyConsumption = energyReadings.length > 0
+                  ? energyReadings.reduce((acc, r) => acc + (r.curr - r.prev), 0)
+                  : (bill.curr_reading - bill.prev_reading) + ((bill.curr_reading_2 || 0) - (bill.prev_reading_2 || 0));
+                const energyTotal = energyConsumption * bill.kwh_value;
+
+                const waterConsumption = waterReadings.length > 0
+                  ? waterReadings.reduce((acc, r) => acc + (r.curr - r.prev), 0)
+                  : (bill.water_curr_reading || 0) - (bill.water_prev_reading || 0) + ((bill.water_curr_reading_2 || 0) - (bill.water_prev_reading_2 || 0));
+                const waterValueTotal = waterConsumption * (bill.water_value || 0);
+
+                const apportionment = bill.include_apportionment ? (bill.apportionment_value || 0) : 0;
+                const reserveFund = bill.include_reserve_fund ? (bill.reserve_fund || 0) : 0;
+                const serviceFee = bill.water_service_fee || 0;
+
+                const dueDateStr = normalizeDateStr(bill.due_date);
+                const isOverdue = !isPaid && remainingAmt > 0 && Boolean(dueDateStr) && dueDateStr < todayStr;
+                const statusRank = isPaid ? 2 : isPartial ? 1 : 0;
+
+                return {
+                  bill,
+                  user,
+                  isPaid,
+                  isPartial,
+                  isOverdue,
+                  paidAmt,
+                  remainingAmt,
+                  energyConsumption,
+                  energyTotal,
+                  waterConsumption,
+                  waterValueTotal,
+                  apportionment,
+                  reserveFund,
+                  serviceFee,
+                  dueDateStr,
+                  statusRank,
+                };
+              });
+
+              const sortedRows = historySort.field === 'default'
+                ? preparedRows
+                : [...preparedRows].sort((a, b) => {
+                    const mult = historySort.dir === 'asc' ? 1 : -1;
+                    switch (historySort.field) {
+                      case 'name':
                         return (
-                          <tr 
-                            key={`desktop-${bill.id}`} 
-                            id={`bill-${bill.id}`}
-                            className={cn(
-                              "border-b border-gray-50 dark:border-white/[0.05] hover:bg-gray-50/50 dark:hover:bg-white/[0.03] transition-all",
-                              isPaid ? 'opacity-75' : '',
-                              highlightedBillId === bill.id ? "bg-indigo-50 dark:bg-indigo-500/15 ring-2 ring-indigo-500 ring-inset" : ""
-                            )}
+                          (a.user?.name || '').localeCompare(b.user?.name || '', 'pt-BR') * mult ||
+                          (b.bill.month_reference || '').localeCompare(a.bill.month_reference || '')
+                        );
+                      case 'energy':
+                        return (toCents(a.energyTotal) - toCents(b.energyTotal)) * mult;
+                      case 'water':
+                        return (toCents(a.waterValueTotal) - toCents(b.waterValueTotal)) * mult;
+                      case 'total':
+                        return (toCents(a.bill.total) - toCents(b.bill.total)) * mult;
+                      case 'status':
+                        return (
+                          (a.statusRank - b.statusRank) * mult ||
+                          (a.user?.name || '').localeCompare(b.user?.name || '', 'pt-BR')
+                        );
+                      default:
+                        return 0;
+                    }
+                  });
+
+              const paidCount = preparedRows.filter(r => r.isPaid).length;
+              const openCount = preparedRows.length - paidCount;
+              const hasActiveFilters = Boolean(searchBill.trim() || filterMonth || statusFilter !== 'all');
+
+              const colTotals = preparedRows.reduce(
+                (acc, r) => {
+                  acc.energyCents += toCents(r.energyTotal);
+                  acc.waterCents += toCents(r.waterValueTotal);
+                  acc.apportionmentCents += toCents(r.apportionment);
+                  acc.reserveCents += toCents(r.reserveFund);
+                  acc.serviceFeeCents += toCents(r.serviceFee);
+                  acc.totalCents += toCents(r.bill.total);
+                  return acc;
+                },
+                {
+                  energyCents: 0,
+                  waterCents: 0,
+                  apportionmentCents: 0,
+                  reserveCents: 0,
+                  serviceFeeCents: 0,
+                  totalCents: 0,
+                }
+              );
+
+              const formatBRLValue = (value: number) =>
+                `R$ ${fromCents(toCents(value)).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+              return (
+                <div className="bg-white dark:bg-[#141416] rounded-2xl border border-slate-200/80 dark:border-zinc-800 shadow-xs overflow-hidden">
+                  {/* Header & Filters Toolbar */}
+                  <div className="p-4 sm:p-5 border-b border-slate-100 dark:border-zinc-800 flex flex-col xl:flex-row xl:items-center justify-between gap-4 bg-slate-50/40 dark:bg-zinc-900/40">
+                    <div>
+                      <div className="flex items-center gap-2.5">
+                        <History size={18} className="text-indigo-600 dark:text-indigo-400 shrink-0" />
+                        <h3 className="text-base font-bold text-slate-900 dark:text-zinc-100 tracking-tight">
+                          Histórico de Lançamentos
+                        </h3>
+                      </div>
+                      <p className="text-xs text-slate-500 dark:text-zinc-400 mt-1 tabular-nums">
+                        {preparedRows.length === 0
+                          ? 'Nenhum lançamento encontrado para os filtros atuais'
+                          : `${preparedRows.length} ${preparedRows.length === 1 ? 'lançamento' : 'lançamentos'} · ${paidCount} ${paidCount === 1 ? 'pago' : 'pagos'} · ${openCount} em aberto`}
+                      </p>
+                    </div>
+
+                    <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2.5">
+                      <div className="relative flex items-center gap-2 bg-white dark:bg-zinc-900 px-3 h-10 rounded-xl border border-slate-200/90 dark:border-zinc-800 focus-within:border-indigo-500 focus-within:ring-2 focus-within:ring-indigo-500/10 transition-all w-full sm:w-64">
+                        <Search size={15} className="text-slate-400 dark:text-zinc-500 shrink-0" />
+                        <input
+                          type="text"
+                          placeholder="Buscar morador, valor, casa, CPF..."
+                          value={searchBill}
+                          onChange={(e) => setSearchBill(e.target.value)}
+                          className="bg-transparent border-none focus:ring-0 text-xs sm:text-sm font-medium text-slate-800 dark:text-zinc-100 placeholder:text-slate-400 dark:placeholder:text-zinc-500 w-full outline-none"
+                        />
+                        {searchBill && (
+                          <button
+                            type="button"
+                            onClick={() => setSearchBill('')}
+                            className="text-slate-400 dark:text-zinc-500 hover:text-slate-700 dark:hover:text-zinc-200 p-0.5 cursor-pointer"
+                            title="Limpar busca"
+                            aria-label="Limpar busca"
                           >
-                            <td className={`px-6 py-4 ${isPaid ? 'line-through text-gray-400 dark:text-zinc-500' : ''}`}>
-                              <span className="font-semibold text-gray-800 dark:text-[#f5f5f7] block">{user?.name || 'Não Identificado'}</span>
-                              <div className="text-xs text-gray-500 dark:text-zinc-400 flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-0.5">
-                                {user?.phone && <span>{user.phone}</span>}
-                                {((user?.street || user?.rua) || (user?.house_number || user?.casa)) && (
-                                  <span className="text-gray-400 dark:text-zinc-500">
-                                    • {[user?.street || user?.rua, (user?.house_number || user?.casa) ? `Casa ${user?.house_number || user?.casa}` : ''].filter(Boolean).join(', ')}
-                                  </span>
+                            <X size={14} />
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-2 bg-white dark:bg-zinc-900 px-3 h-10 rounded-xl border border-slate-200/90 dark:border-zinc-800 w-full sm:w-auto">
+                        <Calendar size={15} className="text-slate-400 dark:text-zinc-500 shrink-0" />
+                        <input
+                          type="month"
+                          value={filterMonth}
+                          onChange={(e) => setFilterMonth(e.target.value)}
+                          className="bg-transparent border-none focus:ring-0 text-xs sm:text-sm font-medium text-slate-800 dark:text-zinc-100 w-full outline-none"
+                        />
+                        {filterMonth && (
+                          <button
+                            type="button"
+                            onClick={() => setFilterMonth('')}
+                            className="text-[11px] text-indigo-600 dark:text-indigo-400 hover:text-indigo-700 whitespace-nowrap font-semibold px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-500/15 cursor-pointer shrink-0"
+                            title="Ver todos os meses"
+                          >
+                            Todos
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-2 bg-white dark:bg-zinc-900 px-3 h-10 rounded-xl border border-slate-200/90 dark:border-zinc-800 w-full sm:w-auto">
+                        <Filter size={15} className="text-slate-400 dark:text-zinc-500 shrink-0" />
+                        <select
+                          value={statusFilter}
+                          onChange={(e) => setStatusFilter(e.target.value as any)}
+                          className="bg-transparent border-none focus:ring-0 text-xs sm:text-sm font-medium text-slate-800 dark:text-zinc-100 w-full outline-none cursor-pointer"
+                        >
+                          <option value="all" className="dark:bg-[#141416]">Todos Status</option>
+                          <option value="pending" className="dark:bg-[#141416]">Pendente</option>
+                          <option value="partial" className="dark:bg-[#141416]">Parcial</option>
+                          <option value="paid" className="dark:bg-[#141416]">Pago</option>
+                        </select>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={exportToPDF}
+                        className="h-10 px-4 bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-200/70 dark:border-indigo-500/25 rounded-xl hover:bg-indigo-100 dark:hover:bg-indigo-500/25 transition-all flex items-center justify-center gap-2 font-semibold text-xs sm:text-sm whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <Download size={15} />
+                        Exportar PDF
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Desktop Table View */}
+                  <div className="overflow-x-auto hidden md:block">
+                    <table className="w-full text-left border-collapse">
+                      <thead>
+                        <tr className="bg-slate-50/90 dark:bg-zinc-900/70 border-b border-slate-200/80 dark:border-zinc-800">
+                          <th className="px-4 py-3 text-[11px] font-bold text-slate-500 dark:text-zinc-400 uppercase tracking-wider">
+                            <button
+                              type="button"
+                              onClick={() => toggleHistorySort('name')}
+                              className="group inline-flex items-center gap-1.5 hover:text-slate-900 dark:hover:text-zinc-100 transition-colors cursor-pointer"
+                            >
+                              Morador
+                              {renderSortIcon('name')}
+                            </button>
+                          </th>
+                          <th className="px-3 py-3 text-[11px] font-bold text-slate-500 dark:text-zinc-400 uppercase tracking-wider text-right whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={() => toggleHistorySort('energy')}
+                              className="group inline-flex items-center justify-end gap-1.5 hover:text-slate-900 dark:hover:text-zinc-100 transition-colors cursor-pointer ml-auto"
+                            >
+                              Energia
+                              {renderSortIcon('energy')}
+                            </button>
+                          </th>
+                          <th className="px-3 py-3 text-[11px] font-bold text-slate-500 dark:text-zinc-400 uppercase tracking-wider text-right whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={() => toggleHistorySort('water')}
+                              className="group inline-flex items-center justify-end gap-1.5 hover:text-slate-900 dark:hover:text-zinc-100 transition-colors cursor-pointer ml-auto"
+                            >
+                              Água
+                              {renderSortIcon('water')}
+                            </button>
+                          </th>
+                          <th className="px-3 py-3 text-[11px] font-bold text-slate-500 dark:text-zinc-400 uppercase tracking-wider text-right whitespace-nowrap">
+                            Adv. / Cont.
+                          </th>
+                          <th className="px-3 py-3 text-[11px] font-bold text-slate-500 dark:text-zinc-400 uppercase tracking-wider text-right whitespace-nowrap">
+                            F. Reserva
+                          </th>
+                          <th className="px-3 py-3 text-[11px] font-bold text-slate-500 dark:text-zinc-400 uppercase tracking-wider text-right whitespace-nowrap">
+                            Taxa Serv.
+                          </th>
+                          <th className="px-3 py-3 text-[11px] font-bold text-slate-500 dark:text-zinc-400 uppercase tracking-wider text-right whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={() => toggleHistorySort('total')}
+                              className="group inline-flex items-center justify-end gap-1.5 hover:text-slate-900 dark:hover:text-zinc-100 transition-colors cursor-pointer ml-auto"
+                            >
+                              Total
+                              {renderSortIcon('total')}
+                            </button>
+                          </th>
+                          <th className="px-3 py-3 text-[11px] font-bold text-slate-500 dark:text-zinc-400 uppercase tracking-wider text-center whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={() => toggleHistorySort('status')}
+                              className="group inline-flex items-center justify-center gap-1.5 hover:text-slate-900 dark:hover:text-zinc-100 transition-colors cursor-pointer mx-auto"
+                            >
+                              Status
+                              {renderSortIcon('status')}
+                            </button>
+                          </th>
+                          <th className="px-4 py-3 text-[11px] font-bold text-slate-500 dark:text-zinc-400 uppercase tracking-wider text-right whitespace-nowrap">
+                            Ações
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-zinc-800/70">
+                        {sortedRows.length === 0 ? (
+                          <tr>
+                            <td colSpan={9} className="px-6 py-14 text-center">
+                              <div className="max-w-sm mx-auto space-y-2">
+                                <History size={36} className="mx-auto text-slate-300 dark:text-zinc-600" />
+                                <p className="text-sm font-semibold text-slate-700 dark:text-zinc-200">
+                                  Nenhum lançamento encontrado
+                                </p>
+                                <p className="text-xs text-slate-500 dark:text-zinc-400">
+                                  Ajuste o mês de referência, o status ou o termo de busca para visualizar outros registros.
+                                </p>
+                                {hasActiveFilters && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setSearchBill('');
+                                      setFilterMonth('');
+                                      setStatusFilter('all');
+                                    }}
+                                    className="mt-2 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-500/15 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 transition-colors cursor-pointer"
+                                  >
+                                    Limpar filtros
+                                  </button>
                                 )}
-                                {user?.cpf && <span className="font-mono text-gray-400 dark:text-zinc-500">• CPF: {user.cpf}</span>}
                               </div>
                             </td>
-                            <td className={`px-6 py-4 text-center text-gray-600 dark:text-zinc-300 tabular-nums whitespace-nowrap ${isPaid ? 'line-through' : ''}`}>
-                              R$ {energyTotal.toFixed(2)}
-                            </td>
-                            <td className={`px-6 py-4 text-center text-gray-600 dark:text-zinc-300 tabular-nums whitespace-nowrap ${isPaid ? 'line-through' : ''}`}>
-                              R$ {waterValueTotal.toFixed(2)}
-                            </td>
-                            <td className={`px-6 py-4 text-center text-gray-600 dark:text-zinc-300 tabular-nums whitespace-nowrap ${isPaid ? 'line-through' : ''}`}>
-                              R$ {apportionment.toFixed(2)}
-                            </td>
-                            <td className={`px-6 py-4 text-center text-gray-600 dark:text-zinc-300 tabular-nums whitespace-nowrap ${isPaid ? 'line-through' : ''}`}>
-                              R$ {reserveFund.toFixed(2)}
-                            </td>
-                            <td className={`px-6 py-4 text-center text-gray-600 dark:text-zinc-300 tabular-nums whitespace-nowrap ${isPaid ? 'line-through' : ''}`}>
-                              R$ {serviceFee.toFixed(2)}
-                            </td>
-                            <td className={`px-6 py-4 text-center font-bold text-indigo-600 dark:text-indigo-400 tabular-nums whitespace-nowrap ${isPaid ? 'line-through' : ''}`}>
-                              R$ {bill.total.toFixed(2)}
-                            </td>
-                            <td className="px-6 py-4 text-center">
-                                <button 
-                                  onClick={() => handleToggleStatusClick(bill)}
-                                  className={`px-3 py-2 rounded-xl text-[11px] font-black flex items-center gap-2 mx-auto transition-all shadow-sm active:scale-95 uppercase tracking-wider ${
-                                    isPaid 
-                                      ? 'bg-green-100 dark:bg-emerald-500/20 text-green-700 dark:text-emerald-300 hover:bg-green-200 dark:hover:bg-emerald-500/30' 
-                                      : isPartial
-                                        ? 'bg-indigo-500 text-white hover:bg-indigo-600'
-                                        : 'bg-indigo-600 text-white hover:bg-indigo-700'
-                                  }`}
-                                >
-                                  {isPaid ? <Check size={14} /> : isPartial ? <CheckCircle size={14} /> : <Check size={14} />}
-                                  {isPaid ? 'PAGO' : isPartial ? 'PARCIAL' : 'RECEBER'}
-                                </button>
-                              {(isPaid || isPartial) && bill.payment_date && (
-                                <div className="text-[10px] text-gray-500 dark:text-zinc-400 mt-1 font-medium">
-                                  Pago em: {new Date(bill.payment_date + 'T12:00:00').toLocaleDateString('pt-BR')}
-                                </div>
-                              )}
-                              {isPartial && (
-                                <div className="text-[10px] font-bold text-blue-600 dark:text-blue-400 mt-1">
-                                  R$ {(bill.amount_paid || 0).toFixed(2)} / R$ {bill.total.toFixed(2)}
-                                </div>
-                              )}
-                            </td>
-                            <td className="px-6 py-4 text-right space-x-1">
-                              <button 
-                                onClick={() => setInvoiceDetailsModal({ isOpen: true, bill })}
-                                className="p-2 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-500/15 rounded-lg transition-all"
-                                title="Ver Extrato / PDF"
+                          </tr>
+                        ) : (
+                          sortedRows.map(({
+                            bill,
+                            user,
+                            isPaid,
+                            isPartial,
+                            isOverdue,
+                            paidAmt,
+                            remainingAmt,
+                            energyConsumption,
+                            energyTotal,
+                            waterConsumption,
+                            waterValueTotal,
+                            apportionment,
+                            reserveFund,
+                            serviceFee,
+                            dueDateStr,
+                          }) => {
+                            const addressLabel = [
+                              user?.street || user?.rua,
+                              user?.house_number || user?.casa ? `Casa ${user?.house_number || user?.casa}` : ''
+                            ].filter(Boolean).join(', ');
+
+                            const dueDateLabel = dueDateStr
+                              ? new Date(dueDateStr + 'T12:00:00').toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' })
+                              : '';
+
+                            return (
+                              <tr
+                                key={`desktop-${bill.id}`}
+                                id={`bill-${bill.id}`}
+                                className={cn(
+                                  "group transition-colors",
+                                  isPaid
+                                    ? "bg-slate-50/40 dark:bg-white/[0.015] hover:bg-slate-50/90 dark:hover:bg-white/[0.03]"
+                                    : "hover:bg-slate-50/70 dark:hover:bg-white/[0.03]",
+                                  highlightedBillId === bill.id && "bg-indigo-50/90 dark:bg-indigo-500/15 ring-2 ring-indigo-500 ring-inset"
+                                )}
                               >
-                                <FileText size={18} />
-                              </button>
-                              <button 
-                                onClick={() => sendWhatsApp(bill)}
-                                className="p-2 text-green-600 dark:text-emerald-400 hover:bg-green-100 dark:hover:bg-emerald-500/15 rounded-lg transition-all"
-                                title="Enviar WhatsApp"
-                              >
-                                <WhatsAppIcon size={18} />
-                              </button>
-                              <button 
-                                onClick={() => handleEditBill(bill)}
-                                className="p-2 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-500/15 rounded-lg transition-all"
-                                title="Editar Lançamento"
-                              >
-                                <Edit2 size={18} />
-                              </button>
-                              <button 
-                                onClick={() => handleDeleteBill(bill.id)}
-                                className="p-2 text-red-600 dark:text-rose-400 hover:bg-red-50 dark:hover:bg-rose-500/15 rounded-lg transition-all"
-                                title="Excluir Lançamento"
-                              >
-                                <Trash2 size={18} />
-                              </button>
+                                <td className="px-4 py-3.5 min-w-[210px] max-w-[290px]">
+                                  <div className="flex items-baseline gap-2 min-w-0">
+                                    <span className={cn(
+                                      "font-semibold text-sm truncate",
+                                      isPaid ? "text-slate-600 dark:text-zinc-300" : "text-slate-900 dark:text-[#f5f5f7]"
+                                    )}>
+                                      {user?.name || 'Não Identificado'}
+                                    </span>
+                                    {!filterMonth && bill.month_reference && (
+                                      <span className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400 shrink-0 tabular-nums">
+                                        · {formatMonthReferenceLabel(bill.month_reference)}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="text-[11px] text-slate-500 dark:text-zinc-400 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 mt-0.5">
+                                    {user?.phone && <span className="tabular-nums">{user.phone}</span>}
+                                    {addressLabel && (
+                                      <span>{user?.phone ? '· ' : ''}{addressLabel}</span>
+                                    )}
+                                    {user?.cpf && (
+                                      <span className="font-mono text-slate-400 dark:text-zinc-500">
+                                        {(user?.phone || addressLabel) ? '· ' : ''}CPF {user.cpf}
+                                      </span>
+                                    )}
+                                    {dueDateLabel && !isPaid && (
+                                      <span className={cn(
+                                        "tabular-nums",
+                                        isOverdue ? "text-rose-600 dark:text-rose-400 font-semibold" : "text-slate-400 dark:text-zinc-500"
+                                      )}>
+                                        {(user?.phone || addressLabel || user?.cpf) ? '· ' : ''}
+                                        {isOverdue ? `Vencida ${dueDateLabel}` : `Venc. ${dueDateLabel}`}
+                                      </span>
+                                    )}
+                                  </div>
+                                </td>
+
+                                <td className="px-3 py-3.5 text-right tabular-nums whitespace-nowrap align-middle">
+                                  {energyTotal > 0 ? (
+                                    <div>
+                                      <span className={cn("text-sm font-medium", isPaid ? "text-slate-500 dark:text-zinc-400" : "text-slate-800 dark:text-zinc-200")}>
+                                        {formatBRLValue(energyTotal)}
+                                      </span>
+                                      {energyConsumption > 0 && (
+                                        <div className="text-[11px] text-slate-400 dark:text-zinc-500">
+                                          {Number(energyConsumption).toLocaleString('pt-BR', { maximumFractionDigits: 0 })} kWh
+                                        </div>
+                                      )}
+                                    </div>
+                                  ) : (
+                                    <span className="text-xs text-slate-300 dark:text-zinc-600">—</span>
+                                  )}
+                                </td>
+
+                                <td className="px-3 py-3.5 text-right tabular-nums whitespace-nowrap align-middle">
+                                  {waterValueTotal > 0 ? (
+                                    <div>
+                                      <span className={cn("text-sm font-medium", isPaid ? "text-slate-500 dark:text-zinc-400" : "text-slate-800 dark:text-zinc-200")}>
+                                        {formatBRLValue(waterValueTotal)}
+                                      </span>
+                                      {waterConsumption > 0 && (
+                                        <div className="text-[11px] text-slate-400 dark:text-zinc-500">
+                                          {Number(waterConsumption).toLocaleString('pt-BR', { maximumFractionDigits: 0 })} m³
+                                        </div>
+                                      )}
+                                    </div>
+                                  ) : (
+                                    <span className="text-xs text-slate-300 dark:text-zinc-600">—</span>
+                                  )}
+                                </td>
+
+                                <td className="px-3 py-3.5 text-right tabular-nums whitespace-nowrap align-middle text-sm">
+                                  {apportionment > 0 ? (
+                                    <span className={isPaid ? "text-slate-500 dark:text-zinc-400" : "text-slate-700 dark:text-zinc-300"}>
+                                      {formatBRLValue(apportionment)}
+                                    </span>
+                                  ) : (
+                                    <span className="text-xs text-slate-300 dark:text-zinc-600">—</span>
+                                  )}
+                                </td>
+
+                                <td className="px-3 py-3.5 text-right tabular-nums whitespace-nowrap align-middle text-sm">
+                                  {reserveFund > 0 ? (
+                                    <span className={isPaid ? "text-slate-500 dark:text-zinc-400" : "text-slate-700 dark:text-zinc-300"}>
+                                      {formatBRLValue(reserveFund)}
+                                    </span>
+                                  ) : (
+                                    <span className="text-xs text-slate-300 dark:text-zinc-600">—</span>
+                                  )}
+                                </td>
+
+                                <td className="px-3 py-3.5 text-right tabular-nums whitespace-nowrap align-middle text-sm">
+                                  {serviceFee > 0 ? (
+                                    <span className={isPaid ? "text-slate-500 dark:text-zinc-400" : "text-slate-700 dark:text-zinc-300"}>
+                                      {formatBRLValue(serviceFee)}
+                                    </span>
+                                  ) : (
+                                    <span className="text-xs text-slate-300 dark:text-zinc-600">—</span>
+                                  )}
+                                </td>
+
+                                <td className="px-3 py-3.5 text-right tabular-nums whitespace-nowrap align-middle">
+                                  <span className={cn(
+                                    "text-sm font-bold",
+                                    isPaid
+                                      ? "text-emerald-700 dark:text-emerald-400"
+                                      : "text-slate-900 dark:text-zinc-100"
+                                  )}>
+                                    {formatBRLValue(bill.total)}
+                                  </span>
+                                  {isPartial && (
+                                    <div className="text-[11px] font-medium text-amber-600 dark:text-amber-400">
+                                      Resta {formatBRLValue(remainingAmt)}
+                                    </div>
+                                  )}
+                                </td>
+
+                                <td className="px-3 py-3.5 text-center align-middle whitespace-nowrap">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleToggleStatusClick(bill)}
+                                    className={cn(
+                                      "px-3 py-1.5 rounded-lg text-[11px] font-bold inline-flex items-center justify-center gap-1.5 transition-all active:scale-95 uppercase tracking-wider cursor-pointer",
+                                      isPaid
+                                        ? "bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-200/80 dark:border-emerald-500/25 hover:bg-emerald-100 dark:hover:bg-emerald-500/25"
+                                        : isPartial
+                                          ? "bg-amber-500 text-white hover:bg-amber-600 shadow-xs"
+                                          : isOverdue
+                                            ? "bg-rose-600 text-white hover:bg-rose-700 shadow-xs"
+                                            : "bg-indigo-600 text-white hover:bg-indigo-700 shadow-xs"
+                                    )}
+                                  >
+                                    {isPaid ? <Check size={13} /> : isPartial ? <CheckCircle size={13} /> : <Check size={13} />}
+                                    {isPaid ? 'Pago' : isPartial ? 'Parcial' : 'Receber'}
+                                  </button>
+                                  {(isPaid || isPartial) && bill.payment_date && (
+                                    <div className="text-[10px] text-slate-400 dark:text-zinc-500 mt-1 tabular-nums">
+                                      Em {new Date(bill.payment_date + 'T12:00:00').toLocaleDateString('pt-BR')}
+                                    </div>
+                                  )}
+                                  {isPartial && (
+                                    <div className="text-[10px] font-semibold text-indigo-600 dark:text-indigo-400 mt-0.5 tabular-nums">
+                                      Pago {formatBRLValue(paidAmt)}
+                                    </div>
+                                  )}
+                                </td>
+
+                                <td className="px-4 py-3.5 text-right align-middle whitespace-nowrap">
+                                  <div className="inline-flex items-center justify-end gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => setInvoiceDetailsModal({ isOpen: true, bill })}
+                                      className="p-2 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-500/15 rounded-lg transition-colors cursor-pointer"
+                                      title="Ver Extrato / PDF"
+                                    >
+                                      <FileText size={16} />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => sendWhatsApp(bill)}
+                                      className="p-2 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-500/15 rounded-lg transition-colors cursor-pointer"
+                                      title="Enviar WhatsApp"
+                                    >
+                                      <WhatsAppIcon size={16} />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleEditBill(bill)}
+                                      className="p-2 text-slate-600 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-white/[0.08] rounded-lg transition-colors cursor-pointer"
+                                      title="Editar Lançamento"
+                                    >
+                                      <Edit2 size={16} />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDeleteBill(bill.id)}
+                                      className="p-2 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/15 rounded-lg transition-colors cursor-pointer"
+                                      title="Excluir Lançamento"
+                                    >
+                                      <Trash2 size={16} />
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })
+                        )}
+                      </tbody>
+                      {sortedRows.length > 0 && (
+                        <tfoot>
+                          <tr className="bg-slate-50/95 dark:bg-zinc-900/80 border-t border-slate-200/80 dark:border-zinc-800 text-xs font-bold text-slate-700 dark:text-zinc-200 tabular-nums">
+                            <td className="px-4 py-3">
+                              Totais ({sortedRows.length} {sortedRows.length === 1 ? 'conta' : 'contas'})
+                            </td>
+                            <td className="px-3 py-3 text-right whitespace-nowrap">
+                              {formatBRLValue(fromCents(colTotals.energyCents))}
+                            </td>
+                            <td className="px-3 py-3 text-right whitespace-nowrap">
+                              {formatBRLValue(fromCents(colTotals.waterCents))}
+                            </td>
+                            <td className="px-3 py-3 text-right whitespace-nowrap">
+                              {formatBRLValue(fromCents(colTotals.apportionmentCents))}
+                            </td>
+                            <td className="px-3 py-3 text-right whitespace-nowrap">
+                              {formatBRLValue(fromCents(colTotals.reserveCents))}
+                            </td>
+                            <td className="px-3 py-3 text-right whitespace-nowrap">
+                              {formatBRLValue(fromCents(colTotals.serviceFeeCents))}
+                            </td>
+                            <td className="px-3 py-3 text-right whitespace-nowrap text-sm font-black text-slate-900 dark:text-white">
+                              {formatBRLValue(fromCents(colTotals.totalCents))}
+                            </td>
+                            <td colSpan={2} className="px-4 py-3 text-right text-[11px] font-semibold text-slate-500 dark:text-zinc-400 whitespace-nowrap">
+                              Recebido: <span className="text-emerald-600 dark:text-emerald-400">{formatBRLValue(totalPaid)}</span>
+                              {' · '}
+                              Em aberto: <span className="text-amber-600 dark:text-amber-400">{formatBRLValue(totalPending)}</span>
                             </td>
                           </tr>
-                        );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-
-              {/* Mobile Card View */}
-              <div className="md:hidden divide-y divide-gray-100 dark:divide-white/[0.06]">
-                {filteredBills.length === 0 ? (
-                  <div className="p-8 text-center text-gray-400 dark:text-zinc-500">
-                    <History size={48} className="mx-auto mb-2 opacity-20" />
-                    <p>Nenhum lançamento encontrado.</p>
+                        </tfoot>
+                      )}
+                    </table>
                   </div>
-                ) : (
-                  filteredBills.map(bill => {
-                    const user = users.find(u => u.id === bill.chacara_user_id);
-                    const isPaid = bill.status === 'paid';
-                    const isPartial = bill.status === 'partial' || (!isPaid && (bill.amount_paid || 0) > 0);
-                    
-                    const energyReadings = bill.energy_readings || [];
-                    const waterReadings = bill.water_readings || [];
 
-                    const energyConsumption = energyReadings.length > 0
-                      ? energyReadings.reduce((acc, r) => acc + (r.curr - r.prev), 0)
-                      : (bill.curr_reading - bill.prev_reading) + ((bill.curr_reading_2 || 0) - (bill.prev_reading_2 || 0));
-                    const energyTotal = energyConsumption * bill.kwh_value;
-                    
-                    const waterConsumption = waterReadings.length > 0
-                      ? waterReadings.reduce((acc, r) => acc + (r.curr - r.prev), 0)
-                      : (bill.water_curr_reading || 0) - (bill.water_prev_reading || 0) + ((bill.water_curr_reading_2 || 0) - (bill.water_prev_reading_2 || 0));
-                    const waterValueTotal = waterConsumption * (bill.water_value || 0);
-                    
-                    const apportionment = bill.include_apportionment ? (bill.apportionment_value || 0) : 0;
-                    const reserveFund = bill.include_reserve_fund ? (bill.reserve_fund || 0) : 0;
-                    const serviceFee = bill.water_service_fee || 0;
-                    
-                    return (
-                      <div 
-                        key={`mobile-${bill.id}`} 
-                        id={`bill-mob-${bill.id}`}
-                        className={cn(
-                          "p-4 space-y-3 transition-all duration-500",
-                          isPaid ? 'bg-gray-50/50 dark:bg-white/[0.02]' : 'bg-white dark:bg-[#1c1c1e]',
-                          highlightedBillId === bill.id ? "bg-indigo-50 dark:bg-indigo-500/15 ring-2 ring-indigo-500 ring-inset" : ""
+                  {/* Mobile Card View */}
+                  <div className="md:hidden divide-y divide-slate-100 dark:divide-zinc-800">
+                    {sortedRows.length === 0 ? (
+                      <div className="p-8 text-center text-slate-400 dark:text-zinc-500 space-y-2">
+                        <History size={40} className="mx-auto opacity-30" />
+                        <p className="text-sm font-semibold text-slate-600 dark:text-zinc-300">Nenhum lançamento encontrado.</p>
+                        {hasActiveFilters && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSearchBill('');
+                              setFilterMonth('');
+                              setStatusFilter('all');
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-500/15"
+                          >
+                            Limpar filtros
+                          </button>
                         )}
-                      >
-                        <div className="flex justify-between items-start">
-                          <div className="flex-1 min-w-0">
-                            <h4 className={`font-bold text-gray-900 dark:text-[#f5f5f7] truncate ${isPaid ? 'line-through text-gray-400 dark:text-zinc-500' : ''}`}>
-                              {user?.name || 'Não Identificado'}
-                            </h4>
-                            <div className="text-xs text-gray-500 dark:text-zinc-400 flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-0.5">
-                              {user?.phone && <span>{user.phone}</span>}
-                              {((user?.street || user?.rua) || (user?.house_number || user?.casa)) && (
-                                <span className="text-gray-400 dark:text-zinc-500">
-                                  • {[user?.street || user?.rua, (user?.house_number || user?.casa) ? `Casa ${user?.house_number || user?.casa}` : ''].filter(Boolean).join(', ')}
+                      </div>
+                    ) : (
+                      sortedRows.map(({
+                        bill,
+                        user,
+                        isPaid,
+                        isPartial,
+                        isOverdue,
+                        paidAmt,
+                        remainingAmt,
+                        energyTotal,
+                        waterValueTotal,
+                        apportionment,
+                        reserveFund,
+                        serviceFee,
+                        dueDateStr,
+                      }) => {
+                        const addressLabel = [
+                          user?.street || user?.rua,
+                          user?.house_number || user?.casa ? `Casa ${user?.house_number || user?.casa}` : ''
+                        ].filter(Boolean).join(', ');
+
+                        const dueDateLabel = dueDateStr
+                          ? new Date(dueDateStr + 'T12:00:00').toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' })
+                          : '';
+
+                        const breakdownItems = [
+                          energyTotal > 0 ? { label: 'Energia', value: energyTotal } : null,
+                          waterValueTotal > 0 ? { label: 'Água', value: waterValueTotal } : null,
+                          apportionment > 0 ? { label: 'Adv./Cont.', value: apportionment } : null,
+                          reserveFund > 0 ? { label: 'F. Reserva', value: reserveFund } : null,
+                          serviceFee > 0 ? { label: 'Taxa Serv.', value: serviceFee } : null,
+                        ].filter(Boolean) as Array<{ label: string; value: number }>;
+
+                        return (
+                          <div
+                            key={`mobile-${bill.id}`}
+                            id={`bill-mob-${bill.id}`}
+                            className={cn(
+                              "p-4 space-y-3 transition-colors",
+                              isPaid ? 'bg-slate-50/50 dark:bg-white/[0.015]' : 'bg-white dark:bg-[#141416]',
+                              highlightedBillId === bill.id && "bg-indigo-50 dark:bg-indigo-500/15 ring-2 ring-indigo-500 ring-inset"
+                            )}
+                          >
+                            <div className="flex justify-between items-start gap-3">
+                              <div className="flex-1 min-w-0">
+                                <div className="flex items-baseline gap-1.5 min-w-0">
+                                  <h4 className={cn(
+                                    "font-bold text-sm truncate",
+                                    isPaid ? "text-slate-600 dark:text-zinc-300" : "text-slate-900 dark:text-[#f5f5f7]"
+                                  )}>
+                                    {user?.name || 'Não Identificado'}
+                                  </h4>
+                                  {bill.month_reference && (
+                                    <span className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400 shrink-0">
+                                      · {formatMonthReferenceLabel(bill.month_reference)}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-xs text-slate-500 dark:text-zinc-400 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 mt-0.5">
+                                  {user?.phone && <span className="tabular-nums">{user.phone}</span>}
+                                  {addressLabel && <span>{user?.phone ? '· ' : ''}{addressLabel}</span>}
+                                  {dueDateLabel && !isPaid && (
+                                    <span className={isOverdue ? 'text-rose-600 dark:text-rose-400 font-semibold' : ''}>
+                                      {(user?.phone || addressLabel) ? '· ' : ''}
+                                      {isOverdue ? `Vencida ${dueDateLabel}` : `Venc. ${dueDateLabel}`}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                              <div className="text-right shrink-0 tabular-nums">
+                                <p className={cn(
+                                  "text-lg font-black",
+                                  isPaid ? "text-emerald-700 dark:text-emerald-400" : "text-slate-900 dark:text-zinc-100"
+                                )}>
+                                  {formatBRLValue(bill.total)}
+                                </p>
+                                {isPartial && (
+                                  <p className="text-[11px] font-semibold text-amber-600 dark:text-amber-400">
+                                    Resta {formatBRLValue(remainingAmt)}
+                                  </p>
+                                )}
+                              </div>
+                            </div>
+
+                            {breakdownItems.length > 0 && (
+                              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-zinc-400 tabular-nums">
+                                {breakdownItems.map((item, idx) => (
+                                  <span key={item.label}>
+                                    {idx > 0 && <span className="mr-3 text-slate-300 dark:text-zinc-700">·</span>}
+                                    <span>{item.label}: </span>
+                                    <strong className="font-semibold text-slate-700 dark:text-zinc-200">{formatBRLValue(item.value)}</strong>
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+
+                            <div className="flex flex-col sm:flex-row gap-2 pt-1">
+                              <button
+                                type="button"
+                                onClick={() => handleToggleStatusClick(bill)}
+                                className={cn(
+                                  "w-full py-2.5 px-4 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition-all active:scale-95 uppercase tracking-wider cursor-pointer",
+                                  isPaid
+                                    ? "bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-200/80 dark:border-emerald-500/25"
+                                    : isPartial
+                                      ? "bg-amber-500 text-white"
+                                      : isOverdue
+                                        ? "bg-rose-600 text-white"
+                                        : "bg-indigo-600 text-white"
+                                )}
+                              >
+                                {isPaid ? <Check size={16} /> : isPartial ? <CheckCircle size={16} /> : <Check size={16} />}
+                                {isPaid ? 'Pago' : isPartial ? `Parcial (Pago ${formatBRLValue(paidAmt)})` : 'Receber'}
+                              </button>
+
+                              <div className="grid grid-cols-2 gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => setInvoiceDetailsModal({ isOpen: true, bill })}
+                                  className="py-2.5 px-3 bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-100 dark:border-indigo-500/25 rounded-xl flex items-center justify-center gap-2 text-xs font-bold transition-all active:scale-95"
+                                  title="Ver Extrato"
+                                >
+                                  <FileText size={16} />
+                                  Extrato PDF
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => sendWhatsApp(bill)}
+                                  className="py-2.5 px-3 bg-green-500 text-white rounded-xl flex items-center justify-center gap-2 text-xs font-bold transition-all active:scale-95"
+                                  title="WhatsApp"
+                                >
+                                  <WhatsAppIcon size={16} />
+                                  WhatsApp
+                                </button>
+                              </div>
+                            </div>
+
+                            <div className="flex justify-between items-center pt-2 border-t border-slate-100 dark:border-zinc-800/70">
+                              <div className="flex gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => handleEditBill(bill)}
+                                  className="p-2 bg-slate-50 dark:bg-white/[0.06] text-slate-600 dark:text-zinc-300 rounded-lg"
+                                  title="Editar Lançamento"
+                                >
+                                  <Edit2 size={15} />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteBill(bill.id)}
+                                  className="p-2 bg-rose-50 dark:bg-rose-500/15 text-rose-600 dark:text-rose-400 rounded-lg"
+                                  title="Excluir Lançamento"
+                                >
+                                  <Trash2 size={15} />
+                                </button>
+                              </div>
+                              {bill.payment_date && (
+                                <span className="text-[11px] font-medium text-slate-400 dark:text-zinc-500 tabular-nums">
+                                  Pago em {new Date(bill.payment_date + 'T12:00:00').toLocaleDateString('pt-BR')}
                                 </span>
                               )}
-                              {user?.cpf && <span className="font-mono text-gray-400 dark:text-zinc-500">• CPF: {user.cpf}</span>}
                             </div>
                           </div>
-                          <div className="text-right">
-                            <p className={`text-xl font-black text-indigo-600 dark:text-indigo-400 ${isPaid ? 'line-through text-gray-400 dark:text-zinc-500' : ''}`}>
-                              R$ {bill.total.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                            </p>
-                            {isPartial && (
-                              <p className="text-[10px] font-bold text-blue-600 dark:text-blue-400">
-                                Pago: R$ {(bill.amount_paid || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                              </p>
-                            )}
-                          </div>
-                        </div>
-
-                        <div className="flex flex-wrap gap-1.5 text-[10px] font-semibold text-gray-500 dark:text-zinc-400 uppercase tracking-wider">
-                          {energyTotal > 0 && <span className="bg-gray-100 dark:bg-white/[0.06] px-2 py-1 rounded-md">Energia: R$ {energyTotal.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>}
-                          {waterValueTotal > 0 && <span className="bg-gray-100 dark:bg-white/[0.06] px-2 py-1 rounded-md">Água: R$ {waterValueTotal.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>}
-                          {apportionment > 0 && <span className="bg-gray-100 dark:bg-white/[0.06] px-2 py-1 rounded-md">Pag. Adv. e Cont.: R$ {apportionment.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>}
-                          {reserveFund > 0 && <span className="bg-gray-100 dark:bg-white/[0.06] px-2 py-1 rounded-md">Fundo: R$ {reserveFund.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>}
-                          {serviceFee > 0 && <span className="bg-gray-100 dark:bg-white/[0.06] px-2 py-1 rounded-md">Taxa: R$ {serviceFee.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>}
-                        </div>
-
-                        <div className="flex flex-col sm:flex-row gap-2 pt-2">
-                            <button 
-                              onClick={() => handleToggleStatusClick(bill)}
-                              className={`w-full py-3 rounded-2xl text-sm font-black flex items-center justify-center gap-3 transition-all shadow-lg active:scale-95 uppercase tracking-widest ${
-                                isPaid 
-                                  ? 'bg-green-100 dark:bg-emerald-500/20 text-green-700 dark:text-emerald-300' 
-                                  : isPartial
-                                    ? 'bg-indigo-500 text-white'
-                                    : 'bg-indigo-600 text-white'
-                              }`}
-                            >
-                              {isPaid ? <Check size={20} /> : isPartial ? <CheckCircle size={20} /> : <Check size={20} />}
-                              {isPaid ? 'PAGO' : isPartial ? 'PARCIAL' : 'RECEBER'}
-                            </button>
-                          
-                          <button 
-                            onClick={() => setInvoiceDetailsModal({ isOpen: true, bill })}
-                            className="w-full sm:w-auto p-3 bg-indigo-50 dark:bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 border border-indigo-100 dark:border-indigo-500/25 rounded-xl flex items-center justify-center transition-all active:scale-95 shadow-sm"
-                            title="Ver Extrato"
-                          >
-                            <FileText size={20} className="sm:hidden mr-2" />
-                            <span className="sm:hidden font-bold">Extrato PDF</span>
-                            <FileText size={20} className="hidden sm:block" />
-                          </button>
-                          
-                          <button 
-                            onClick={() => sendWhatsApp(bill)}
-                            className="w-full sm:w-auto p-3 bg-green-500 text-white rounded-xl flex items-center justify-center transition-all active:scale-95 shadow-sm"
-                            title="WhatsApp"
-                          >
-                            <WhatsAppIcon size={20} className="sm:hidden mr-2" />
-                            <span className="sm:hidden font-bold">WhatsApp</span>
-                            <WhatsAppIcon size={20} className="hidden sm:block" />
-                          </button>
-                        </div>
-
-                        <div className="flex justify-between items-center pt-2 border-t border-gray-100 dark:border-white/[0.06]">
-                          <div className="flex gap-2">
-                            <button 
-                              onClick={() => handleEditBill(bill)}
-                              className="p-2 bg-gray-50 dark:bg-white/[0.06] text-gray-600 dark:text-zinc-300 rounded-lg active:bg-gray-100 dark:active:bg-white/[0.12]"
-                            >
-                              <Edit2 size={16} />
-                            </button>
-                            <button 
-                              onClick={() => handleDeleteBill(bill.id)}
-                              className="p-2 bg-red-50 dark:bg-rose-500/15 text-red-600 dark:text-rose-400 rounded-lg active:bg-red-100 dark:active:bg-rose-500/25"
-                            >
-                              <Trash2 size={16} />
-                            </button>
-                          </div>
-                          {bill.payment_date && (
-                            <span className="text-[10px] font-bold text-gray-400 dark:text-zinc-500 uppercase">
-                              Pago em: {new Date(bill.payment_date + 'T12:00:00').toLocaleDateString('pt-BR')}
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-            </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
           </motion.div>
         )}
 
@@ -5085,6 +5467,215 @@ Verifiquei aqui que constam valores pendentes em seu nome acumulados.
             </div>
           </motion.div>
         </div>,
+        document.body
+      )}
+      {whatsappDebitsModal.isOpen && whatsappDebitsModal.bill && whatsappDebitsModal.user && createPortal(
+        (() => {
+          const modalBill = whatsappDebitsModal.bill!;
+          const modalUser = whatsappDebitsModal.user!;
+          const selectedDebits = whatsappDebitsModal.debits.filter(d =>
+            whatsappDebitsModal.selectedBillIds.includes(d.billId)
+          );
+          const totals = calculateBillWithSelectedDebits(modalBill, selectedDebits);
+          const allSelected =
+            whatsappDebitsModal.debits.length > 0 &&
+            whatsappDebitsModal.selectedBillIds.length === whatsappDebitsModal.debits.length;
+
+          const toggleDebitSelection = (billId: number) => {
+            setWhatsappDebitsModal(prev => {
+              const exists = prev.selectedBillIds.includes(billId);
+              return {
+                ...prev,
+                selectedBillIds: exists
+                  ? prev.selectedBillIds.filter(id => id !== billId)
+                  : [...prev.selectedBillIds, billId],
+              };
+            });
+          };
+
+          const toggleSelectAll = () => {
+            setWhatsappDebitsModal(prev => ({
+              ...prev,
+              selectedBillIds: allSelected ? [] : prev.debits.map(d => d.billId),
+            }));
+          };
+
+          const handleConfirmSendWhatsApp = () => {
+            openWhatsAppForBill(modalBill, modalUser, selectedDebits);
+            setWhatsappDebitsModal({
+              isOpen: false,
+              bill: null,
+              user: null,
+              debits: [],
+              selectedBillIds: [],
+            });
+          };
+
+          const handleCloseDebitsModal = () => {
+            setWhatsappDebitsModal({
+              isOpen: false,
+              bill: null,
+              user: null,
+              debits: [],
+              selectedBillIds: [],
+            });
+          };
+
+          return (
+            <div
+              className="fixed inset-0 z-[80] bg-black/60 backdrop-blur-sm flex items-end sm:items-center justify-center sm:p-4"
+              onClick={handleCloseDebitsModal}
+            >
+              <div
+                className="bg-white dark:bg-[#1c1c1e] border border-gray-100 dark:border-white/[0.08] rounded-t-3xl sm:rounded-3xl shadow-2xl w-full sm:max-w-lg max-h-[90vh] flex flex-col overflow-hidden"
+                onClick={e => e.stopPropagation()}
+              >
+                <div className="px-5 py-4 border-b border-gray-100 dark:border-white/[0.08] bg-gray-50/80 dark:bg-white/[0.03] flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <h3 className="font-bold text-gray-900 dark:text-[#f5f5f7] text-base flex items-center gap-2">
+                      <WhatsAppIcon size={18} className="text-green-600 dark:text-emerald-400 shrink-0" />
+                      <span className="truncate">Incluir Débitos Anteriores</span>
+                    </h3>
+                    <p className="text-xs text-gray-500 dark:text-zinc-400 truncate mt-0.5">
+                      {modalUser.name} • {formatMonthReferenceLabel(modalBill.month_reference)}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleCloseDebitsModal}
+                    className="p-2 rounded-full text-gray-400 hover:bg-gray-200 dark:hover:bg-white/[0.08] transition-colors shrink-0"
+                    aria-label="Fechar"
+                  >
+                    <X size={18} />
+                  </button>
+                </div>
+
+                <div className="p-5 overflow-y-auto flex-1 space-y-4">
+                  <div className="p-3.5 rounded-2xl bg-indigo-50/70 dark:bg-indigo-500/10 border border-indigo-100 dark:border-indigo-500/20 flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-indigo-600 dark:text-indigo-400 block">
+                        Conta Atual (obrigatória)
+                      </span>
+                      <span className="text-sm font-bold text-gray-900 dark:text-[#f5f5f7]">
+                        {formatMonthReferenceLabel(modalBill.month_reference)}
+                      </span>
+                    </div>
+                    <span className="text-sm font-black text-indigo-700 dark:text-indigo-300 tabular-nums shrink-0">
+                      R$ {formatPtBrCurrencyValue(totals.currentBillAmount)}
+                    </span>
+                  </div>
+
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-zinc-400">
+                        Débitos pendentes ({whatsappDebitsModal.debits.length})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={toggleSelectAll}
+                        className="text-xs font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                      >
+                        {allSelected ? 'Limpar seleção' : 'Selecionar todos'}
+                      </button>
+                    </div>
+
+                    <div className="space-y-2">
+                      {whatsappDebitsModal.debits.map(debit => {
+                        const isChecked = whatsappDebitsModal.selectedBillIds.includes(debit.billId);
+                        const hasOriginalDifferent =
+                          debit.status === 'partial' || debit.originalAmountCents !== debit.pendingAmountCents;
+
+                        return (
+                          <label
+                            key={debit.billId}
+                            className={cn(
+                              'flex items-start justify-between gap-3 p-3.5 rounded-2xl border cursor-pointer transition-all select-none',
+                              isChecked
+                                ? 'bg-emerald-50/70 dark:bg-emerald-500/10 border-emerald-300 dark:border-emerald-500/40'
+                                : 'bg-gray-50/60 dark:bg-zinc-900/60 border-gray-200/80 dark:border-zinc-800 hover:border-gray-300 dark:hover:border-zinc-700'
+                            )}
+                          >
+                            <div className="flex items-start gap-3 min-w-0">
+                              <input
+                                type="checkbox"
+                                checked={isChecked}
+                                onChange={() => toggleDebitSelection(debit.billId)}
+                                className="mt-0.5 w-4 h-4 rounded border-gray-300 text-emerald-600 focus:ring-emerald-500 shrink-0"
+                              />
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="text-sm font-bold text-gray-900 dark:text-zinc-100">
+                                    {debit.monthLabel}
+                                  </span>
+                                  {debit.status === 'partial' && (
+                                    <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-300">
+                                      Parcial
+                                    </span>
+                                  )}
+                                </div>
+                                {hasOriginalDifferent && (
+                                  <div className="text-[11px] text-gray-500 dark:text-zinc-400 mt-0.5 tabular-nums">
+                                    Original: R$ {formatPtBrCurrencyValue(debit.originalAmount)} • Pago: R$ {formatPtBrCurrencyValue(debit.paidAmount)}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="text-right shrink-0">
+                              <span className="text-sm font-black text-gray-900 dark:text-zinc-100 tabular-nums block">
+                                R$ {formatPtBrCurrencyValue(debit.pendingAmount)}
+                              </span>
+                              <span className="text-[10px] text-gray-400 dark:text-zinc-500 uppercase font-semibold">
+                                Pendente
+                              </span>
+                            </div>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="px-5 py-4 border-t border-gray-100 dark:border-white/[0.08] bg-gray-50/80 dark:bg-white/[0.03] space-y-3">
+                  <div className="space-y-1 text-xs">
+                    <div className="flex justify-between text-gray-500 dark:text-zinc-400">
+                      <span>Conta atual:</span>
+                      <span className="font-semibold tabular-nums">R$ {formatPtBrCurrencyValue(totals.currentBillAmount)}</span>
+                    </div>
+                    <div className="flex justify-between text-gray-500 dark:text-zinc-400">
+                      <span>Débitos selecionados ({selectedDebits.length}):</span>
+                      <span className="font-semibold tabular-nums">R$ {formatPtBrCurrencyValue(totals.selectedDebitsAmount)}</span>
+                    </div>
+                    <div className="flex justify-between items-center pt-1.5 border-t border-gray-200/70 dark:border-zinc-800 text-sm">
+                      <span className="font-bold text-gray-900 dark:text-zinc-100">Total a pagar:</span>
+                      <span className="text-lg font-black text-emerald-600 dark:text-emerald-400 tabular-nums">
+                        R$ {formatPtBrCurrencyValue(totals.totalToPay)}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col-reverse sm:flex-row gap-2.5">
+                    <button
+                      type="button"
+                      onClick={handleCloseDebitsModal}
+                      className="sm:w-1/3 py-3 px-4 rounded-xl bg-gray-200 dark:bg-white/[0.1] text-gray-700 dark:text-zinc-200 font-bold text-xs uppercase tracking-wider hover:bg-gray-300 dark:hover:bg-white/[0.15] transition-all cursor-pointer"
+                    >
+                      Cancelar
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleConfirmSendWhatsApp}
+                      className="sm:flex-1 py-3 px-4 rounded-xl bg-green-500 hover:bg-green-600 text-white font-black text-xs uppercase tracking-wider flex items-center justify-center gap-2 shadow-sm transition-all active:scale-95 cursor-pointer"
+                    >
+                      <WhatsAppIcon size={16} />
+                      Enviar pelo WhatsApp
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          );
+        })(),
         document.body
       )}
     </div>

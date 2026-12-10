@@ -29,6 +29,11 @@ import {
   parseSplitsSafe,
   computeFinancialDashboard,
 } from "./src/lib/financeMath";
+import {
+  cleanChacaraAddressNumber,
+  encodeChacaraUserPhone,
+  decodeChacaraUser,
+} from "./src/lib/chacaraUserMetadata";
 
 let currentDir = process.cwd();
 // Removing import.meta.url to prevent Vercel ncc build errors
@@ -3451,68 +3456,7 @@ Retorne APENAS o texto da legenda formatada, sem comentários extras, introduç�
   });
 
   // --- Chácara Module Helpers & Routes ---
-  const cleanAddressNumber = (val: any): string => {
-    if (val === null || val === undefined) return '';
-    let str = String(val).trim();
-    // Remove "Rua", "Casa", "Alameda", "Lote", "Lt", "Chácara", "Quadra", "Qd", "Nº", "No", etc.
-    str = str.replace(/\b(rua|casa|alameda|lote|lt|chacara|chácara|quadra|qd|nº|no|num|numero|número)\b/gi, '');
-    str = str.replace(/^(r\.|c\.|lt\.|qd\.|n\.|no\.)\s*/gi, '');
-    str = str.replace(/^(rua|casa|r|c)\s*[:\-.]?\s*/i, '');
-    str = str.replace(/^[\s:\-./,]+|[\s:\-./,]+$/g, '').trim();
-    return str;
-  };
-
-  const encodeChacaraUserPhone = (phone: string, meta: { street?: string; house_number?: string; cpf?: string; energy_meter_statuses?: boolean[]; water_meter_statuses?: boolean[] }) => {
-    const cleanPhone = (phone || "").replace(/^\[META:[^\]]+\]\n?/is, "");
-    const cleanStreet = cleanAddressNumber(meta.street);
-    const cleanHouse = cleanAddressNumber(meta.house_number);
-    if (!cleanStreet && !cleanHouse && !meta.cpf && !meta.energy_meter_statuses && !meta.water_meter_statuses) {
-      return cleanPhone;
-    }
-    const jsonMeta = JSON.stringify({
-      street: cleanStreet,
-      house_number: cleanHouse,
-      cpf: meta.cpf || "",
-      energy_meter_statuses: meta.energy_meter_statuses,
-      water_meter_statuses: meta.water_meter_statuses
-    });
-    return `[META:${jsonMeta}]\n${cleanPhone}`;
-  };
-
-  const decodeChacaraUser = (u: any) => {
-    if (!u) return u;
-    let street = cleanAddressNumber(u.street || u.rua || "");
-    let house_number = cleanAddressNumber(u.house_number || u.casa || "");
-    let cpf = u.cpf || "";
-    let phone = u.phone || "";
-    let energy_meter_statuses = u.energy_meter_statuses;
-    let water_meter_statuses = u.water_meter_statuses;
-
-    const match = phone.match(/^\[META:([^\]]+)\]\n?(.*)$/s);
-    if (match) {
-      try {
-        const meta = JSON.parse(match[1]);
-        if (!street && meta.street) street = cleanAddressNumber(meta.street);
-        if (!house_number && meta.house_number) house_number = cleanAddressNumber(meta.house_number);
-        if (!cpf && meta.cpf) cpf = meta.cpf;
-        if (!energy_meter_statuses && meta.energy_meter_statuses) energy_meter_statuses = meta.energy_meter_statuses;
-        if (!water_meter_statuses && meta.water_meter_statuses) water_meter_statuses = meta.water_meter_statuses;
-        phone = match[2] || "";
-      } catch (e) {
-        console.error("Error decoding chacara user metadata:", e);
-      }
-    }
-
-    return {
-      ...u,
-      phone,
-      street,
-      house_number,
-      cpf,
-      energy_meter_statuses,
-      water_meter_statuses
-    };
-  };
+  const cleanAddressNumber = cleanChacaraAddressNumber;
 
   app.get("/api/chacara/users", async (req, res) => {
     const user = (req as any).user;

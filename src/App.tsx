@@ -14,6 +14,82 @@ export default function App() {
     let isMounted = true;
     let authSubscription: any = null;
 
+    const clearStoredSupabaseTokens = () => {
+      try {
+        Object.keys(localStorage).forEach((k) => {
+          if (k.startsWith('sb-') || k.startsWith('supabase')) {
+            localStorage.removeItem(k);
+          }
+        });
+      } catch {
+        // ignore storage access errors
+      }
+    };
+
+    const sanitizeOrRefreshStoredSession = async (supabaseUrl: string, supabaseKey: string) => {
+      try {
+        const authKeys = Object.keys(localStorage).filter((k) => /^sb-.*-auth-token$/.test(k));
+        if (authKeys.length === 0) return;
+
+        for (const storageKey of authKeys) {
+          const raw = localStorage.getItem(storageKey);
+          if (!raw) continue;
+
+          let parsed: any = null;
+          try {
+            parsed = JSON.parse(raw);
+          } catch {
+            clearStoredSupabaseTokens();
+            return;
+          }
+
+          if (!parsed || typeof parsed !== 'object' || !parsed.access_token || !parsed.refresh_token) {
+            clearStoredSupabaseTokens();
+            return;
+          }
+
+          const expiresAtSec = Number(parsed.expires_at || 0);
+          const needsRefresh = !Number.isFinite(expiresAtSec) || expiresAtSec * 1000 - Date.now() < 90_000;
+          if (!needsRefresh) continue;
+
+          try {
+            const refreshRes = await fetch(`${supabaseUrl}/auth/v1/token?grant_type=refresh_token`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                apikey: supabaseKey,
+                Authorization: `Bearer ${supabaseKey}`,
+              },
+              body: JSON.stringify({ refresh_token: parsed.refresh_token }),
+            });
+
+            if (refreshRes.ok) {
+              const refreshed = await refreshRes.json();
+              if (refreshed?.access_token && refreshed?.refresh_token) {
+                const nextSession = {
+                  ...parsed,
+                  ...refreshed,
+                  expires_at:
+                    refreshed.expires_at ??
+                    Math.floor(Date.now() / 1000) + Number(refreshed.expires_in || 3600),
+                };
+                localStorage.setItem(storageKey, JSON.stringify(nextSession));
+              }
+            } else if (refreshRes.status >= 400 && refreshRes.status < 500 && refreshRes.status !== 429) {
+              // Stale/revoked refresh token (e.g. Invalid Refresh Token: Refresh Token Not Found)
+              console.warn('Sessão expirada ou inválida removida automaticamente.');
+              clearStoredSupabaseTokens();
+              return;
+            }
+          } catch {
+            // Transient network error: preserve existing storage so Supabase can retry normally
+          }
+        }
+      } catch {
+        // ignore storage errors
+      }
+    };
+
     async function initializeAuth() {
       try {
         // 1. Fetch server-provided config or fallback
@@ -35,7 +111,11 @@ export default function App() {
           console.warn('Could not fetch /api/config, using default credentials:', cfgErr);
         }
 
-        // 2. Create Supabase client with persistent session enabled
+        // 2. Validate/refresh any expired stored token before instantiating Supabase client
+        // so stale refresh tokens never trigger unhandled AuthApiError during _recoverAndRefresh
+        await sanitizeOrRefreshStoredSession(url, key);
+
+        // 3. Create Supabase client with persistent session enabled
         const client = createClient(url, key, {
           auth: {
             persistSession: true,
@@ -47,34 +127,13 @@ export default function App() {
         if (!isMounted) return;
         setSupabaseClient(client);
 
-        // 3. Check for existing session in localStorage / cookies
-        const { data, error } = await client.auth.getSession();
-        
-        if (error) {
-          console.error('Session retrieval error:', error.message);
-          const errorMsg = (error.message || '').toLowerCase();
-          if (errorMsg.includes('refresh token') || errorMsg.includes('refresh_token')) {
-            // Invalid refresh token: cleanly reset Supabase auth keys
-            for (let i = 0; i < localStorage.length; i++) {
-              const k = localStorage.key(i);
-              if (k && (k.startsWith('sb-') || k.startsWith('supabase'))) {
-                localStorage.removeItem(k);
-              }
-            }
-          }
-          if (isMounted) setSession(null);
-        } else if (data?.session) {
-          if (isMounted) setSession(data.session);
-        } else {
-          if (isMounted) setSession(null);
-        }
-
-        // 4. Listen for auth changes (login, logout, token refresh)
+        // 4. Listen for auth changes immediately (login, logout, token refresh, forced sign-out)
         const { data: subData } = client.auth.onAuthStateChange((event, newSession) => {
           if (!isMounted) return;
           console.log('[Auth] State changed:', event);
 
           if (event === 'SIGNED_OUT' || (event as string) === 'USER_DELETED') {
+            clearStoredSupabaseTokens();
             setSession(null);
           } else if (newSession) {
             setSession(newSession);
@@ -82,8 +141,26 @@ export default function App() {
         });
 
         authSubscription = subData.subscription;
+
+        // 5. Check for existing session in localStorage / cookies
+        const { data, error } = await client.auth.getSession();
+        
+        if (error) {
+          console.warn('Session retrieval warning:', error.message);
+          const errorMsg = (error.message || '').toLowerCase();
+          if (errorMsg.includes('refresh token') || errorMsg.includes('refresh_token') || errorMsg.includes('invalid')) {
+            clearStoredSupabaseTokens();
+            await client.auth.signOut({ scope: 'local' }).catch(() => {});
+          }
+          if (isMounted) setSession(null);
+        } else if (data?.session) {
+          if (isMounted) setSession(data.session);
+        } else {
+          if (isMounted) setSession(null);
+        }
       } catch (err: any) {
-        console.error('Auth initialization error:', err);
+        console.warn('Auth initialization recovery:', err?.message || err);
+        clearStoredSupabaseTokens();
         if (isMounted) setSession(null);
       } finally {
         // Crucial: Only stop loading after session has been verified, avoiding any flash of Login!
@@ -125,6 +202,15 @@ export default function App() {
   const handleLogout = async () => {
     if (supabaseClient) {
       await supabaseClient.auth.signOut().catch(() => {});
+      try {
+        Object.keys(localStorage).forEach((k) => {
+          if (k.startsWith('sb-') || k.startsWith('supabase')) {
+            localStorage.removeItem(k);
+          }
+        });
+      } catch {
+        // ignore
+      }
       setSession(null);
     }
   };
