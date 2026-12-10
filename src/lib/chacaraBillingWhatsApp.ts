@@ -47,6 +47,67 @@ export function formatPtBrCurrencyValue(amount: number): string {
   });
 }
 
+/**
+ * Computes default `reading_date` and `due_date` (YYYY-MM-DD) within the given
+ * competence `monthReference` (`YYYY-MM`).
+ *
+ * Ex.: `2026-11` com `defaultReadingDay = 15` resulta em `readingDate = '2026-11-15'`.
+ */
+export function computeChacaraBillDatesFromCompetence(
+  monthReference: string,
+  defaultReadingDay: number = 5,
+  defaultDueDay: number = 10,
+  fallbackMonthReference?: string
+): { monthReference: string; readingDate: string; dueDate: string } {
+  const raw = (monthReference || '').trim();
+  const match = /^(\d{4})-(\d{2})$/.exec(raw);
+  let refYear: number;
+  let refMonth: number;
+
+  if (match) {
+    refYear = Number(match[1]);
+    refMonth = Number(match[2]);
+  } else {
+    const fbMatch = /^(\d{4})-(\d{2})$/.exec((fallbackMonthReference || '').trim());
+    if (fbMatch) {
+      refYear = Number(fbMatch[1]);
+      refMonth = Number(fbMatch[2]);
+    } else {
+      const now = new Date();
+      refYear = now.getFullYear();
+      refMonth = now.getMonth() + 1;
+    }
+  }
+
+  if (!Number.isFinite(refYear) || !Number.isFinite(refMonth) || refMonth < 1 || refMonth > 12) {
+    const now = new Date();
+    refYear = now.getFullYear();
+    refMonth = now.getMonth() + 1;
+  }
+
+  const daysInMonth = new Date(refYear, refMonth, 0).getDate();
+
+  const readingDayNum =
+    Number.isFinite(Number(defaultReadingDay)) && Number(defaultReadingDay) > 0
+      ? Math.trunc(Number(defaultReadingDay))
+      : 5;
+  const clampedReadingDay = Math.min(Math.max(1, readingDayNum), daysInMonth);
+
+  const dueDayNum =
+    Number.isFinite(Number(defaultDueDay)) && Number(defaultDueDay) > 0
+      ? Math.trunc(Number(defaultDueDay))
+      : 10;
+  const clampedDueDay = Math.min(Math.max(1, dueDayNum), daysInMonth);
+
+  const mm = String(refMonth).padStart(2, '0');
+  const normalizedRef = `${refYear}-${mm}`;
+  return {
+    monthReference: normalizedRef,
+    readingDate: `${normalizedRef}-${String(clampedReadingDay).padStart(2, '0')}`,
+    dueDate: `${normalizedRef}-${String(clampedDueDay).padStart(2, '0')}`,
+  };
+}
+
 function isPriorCompetency(candidate: ChacaraBill, currentBill: ChacaraBill): boolean {
   const candRef = (candidate.month_reference || '').trim();
   const currRef = (currentBill.month_reference || '').trim();

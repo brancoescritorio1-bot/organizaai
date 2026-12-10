@@ -75,6 +75,7 @@ import {
   PriorPendingDebit,
   buildChacaraBillWhatsAppMessage,
   calculateBillWithSelectedDebits,
+  computeChacaraBillDatesFromCompetence,
   formatMonthReferenceLabel,
   formatPtBrCurrencyValue,
   getResidentPriorPendingDebits,
@@ -668,8 +669,21 @@ export const ChacaraManager: React.FC<ChacaraManagerProps> = ({ fetchWithAuth, a
         // Apply default month reference ONLY on initial mount so user's active filter never snaps back
         if (!hasInitializedMonthRef.current) {
           hasInitializedMonthRef.current = true;
-          if (sData.default_month_reference && !editingBill && !billForm.user_id) {
-            setBillForm(prev => ({ ...prev, month_reference: sData.default_month_reference }));
+          if (!editingBill && !billForm.user_id) {
+            const initialMonthRef = sData.default_month_reference || getLocalTodayStr().slice(0, 7);
+            const { monthReference, readingDate, dueDate } = computeChacaraBillDatesFromCompetence(
+              initialMonthRef,
+              sData.default_reading_day,
+              sData.default_due_day
+            );
+            setBillForm(prev => ({
+              ...prev,
+              month_reference: monthReference,
+              reading_date: readingDate,
+              due_date: dueDate
+            }));
+          }
+          if (sData.default_month_reference) {
             setFilterMonth(sData.default_month_reference);
           }
         }
@@ -808,13 +822,15 @@ export const ChacaraManager: React.FC<ChacaraManagerProps> = ({ fetchWithAuth, a
     const user = users.find(u => u.id === Number(userId));
     if (user) {
       const currentMonthRef = billForm.month_reference || getLocalTodayStr().slice(0, 7);
-      const [refYearRaw, refMonthRaw] = currentMonthRef.split('-').map(Number);
-      const refYear = Number.isFinite(refYearRaw) ? refYearRaw : new Date().getFullYear();
-      const refMonth = Number.isFinite(refMonthRaw) ? refMonthRaw : (new Date().getMonth() + 1);
-      const readingDayMax = new Date(refYear, refMonth - 1, 0).getDate();
-      const readingDate = new Date(refYear, refMonth - 2, Math.min(Math.max(1, settings.default_reading_day || 5), readingDayMax));
-      const dueDayMax = new Date(refYear, refMonth, 0).getDate();
-      const dueDate = new Date(refYear, refMonth - 1, Math.min(Math.max(1, settings.default_due_day || 10), dueDayMax));
+      const {
+        monthReference: normalizedMonthRef,
+        readingDate: computedReadingDate,
+        dueDate: computedDueDate
+      } = computeChacaraBillDatesFromCompetence(
+        currentMonthRef,
+        settings.default_reading_day,
+        settings.default_due_day
+      );
 
       // Initialize energy readings - ONLY ACTIVE METERS
       const energyReadings = [];
@@ -879,9 +895,9 @@ export const ChacaraManager: React.FC<ChacaraManagerProps> = ({ fetchWithAuth, a
         apportionment_value: settings.default_apportionment_value,
         include_apportionment: true,
         include_reserve_fund: true,
-        reading_date: getLocalTodayStr(readingDate),
-        due_date: getLocalTodayStr(dueDate),
-        month_reference: currentMonthRef,
+        reading_date: computedReadingDate,
+        due_date: computedDueDate,
+        month_reference: normalizedMonthRef,
         energy_readings: energyReadings,
         water_readings: waterReadings
       });
@@ -891,11 +907,16 @@ export const ChacaraManager: React.FC<ChacaraManagerProps> = ({ fetchWithAuth, a
   };
 
   const handleClearBillForm = () => {
+    const { monthReference, readingDate, dueDate } = computeChacaraBillDatesFromCompetence(
+      settings.default_month_reference || getLocalTodayStr().slice(0, 7),
+      settings.default_reading_day,
+      settings.default_due_day
+    );
     setBillForm({
       user_id: '',
-      month_reference: settings.default_month_reference || getLocalTodayStr().slice(0, 7),
-      reading_date: '',
-      due_date: '',
+      month_reference: monthReference,
+      reading_date: readingDate,
+      due_date: dueDate,
       prev_reading: 0,
       curr_reading: 0,
       prev_reading_2: 0,
@@ -977,8 +998,17 @@ export const ChacaraManager: React.FC<ChacaraManagerProps> = ({ fetchWithAuth, a
     const waterServiceFee = saveTotals.waterServiceFee;
     const total = saveTotals.total;
 
+    const fallbackDates = computeChacaraBillDatesFromCompetence(
+      billForm.month_reference || getLocalTodayStr().slice(0, 7),
+      settings.default_reading_day,
+      settings.default_due_day
+    );
+
     const payload = {
       ...billForm,
+      month_reference: billForm.month_reference || fallbackDates.monthReference,
+      reading_date: billForm.reading_date || fallbackDates.readingDate,
+      due_date: billForm.due_date || fallbackDates.dueDate,
       chacara_user_id: Number(billForm.user_id),
       reserve_fund: reserveFund,
       water_service_fee: waterServiceFee,
@@ -1402,6 +1432,21 @@ export const ChacaraManager: React.FC<ChacaraManagerProps> = ({ fetchWithAuth, a
 
       if (res.ok) {
         setSettings(settingsForm);
+        if (!editingBill && !billForm.user_id) {
+          const nextMonthRef =
+            settingsForm.default_month_reference || billForm.month_reference || getLocalTodayStr().slice(0, 7);
+          const { monthReference, readingDate, dueDate } = computeChacaraBillDatesFromCompetence(
+            nextMonthRef,
+            settingsForm.default_reading_day,
+            settingsForm.default_due_day
+          );
+          setBillForm(prev => ({
+            ...prev,
+            month_reference: monthReference,
+            reading_date: readingDate,
+            due_date: dueDate,
+          }));
+        }
         toast('Configurações salvas!');
       } else {
         const err = await res.json().catch(() => ({ message: res.statusText }));
@@ -3383,7 +3428,25 @@ Verifiquei aqui que constam valores pendentes em seu nome acumulados.
                     <input 
                       type="month"
                       value={billForm.month_reference}
-                      onChange={e => setBillForm({ ...billForm, month_reference: e.target.value })}
+                      onChange={e => {
+                        const nextMonthRef = e.target.value;
+                        setBillForm(prev => {
+                          if (!/^\d{4}-\d{2}$/.test(nextMonthRef)) {
+                            return { ...prev, month_reference: nextMonthRef };
+                          }
+                          const { readingDate, dueDate } = computeChacaraBillDatesFromCompetence(
+                            nextMonthRef,
+                            settings.default_reading_day,
+                            settings.default_due_day
+                          );
+                          return {
+                            ...prev,
+                            month_reference: nextMonthRef,
+                            reading_date: readingDate,
+                            due_date: dueDate,
+                          };
+                        });
+                      }}
                       className="w-full px-3.5 py-2.5 bg-slate-50/70 dark:bg-zinc-900 border border-slate-200 dark:border-white/[0.1] rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900/10 dark:focus:ring-white/10 focus:border-slate-800 dark:focus:border-white/25 transition-all text-xs font-bold text-slate-800 dark:text-zinc-100"
                     />
                   </div>
